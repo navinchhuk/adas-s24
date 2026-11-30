@@ -1,0 +1,50 @@
+# Version catalog — every version below was verified to exist on
+# Google Maven / Maven Central on 2026-11-30 (see README.md, "Verified
+# dependency versions"). Do not bump versions without re-checking.
+[versions]
+# Android Gradle Plugin 8.7.3 (POM verified, HTTP 200 on Google Maven).
+agp = "8.7.3"
+# Kotlin 2.0.21 (POM verified, HTTP 200 on Maven Central).
+kotlin = "2.0.21"
+# CameraX 1.4.0 — compatible with compileSdk 34 and Kotlin 2.0.21
+# metadata. (1.7.0 needs compileSdk 36 + Kotlin 2.2, which this
+# toolchain cannot provide; see build notes.)
+camerax = "1.4.0"
+# kotlinx-coroutines-android 1.10.2 — latest on Maven Central.
+coroutines = "1.10.2"
+# LiteRT 1.4.2 — the LAST line that ships Interpreter + GpuDelegate on
+# Android. LiteRT 2.x (latest 2.4.1) made Interpreter CPU-only and moved
+# GPU to the CompiledModel API, so 1.4.2 is the correct pin for the
+# Interpreter + GpuDelegate architecture used by ObjectDetector.kt.
+# Verified via Google Maven metadata (dl.google.com).
+litert = "1.4.2"
+# OpenCV 4.12.0 — Maven Central artifact org.opencv:opencv
+# (POM verified, HTTP 200). NOTE: org.opencv:opencv-android does NOT
+# exist as a Maven Central artifact; use org.opencv:opencv.
+opencv = "4.12.0"
+appcompat = "1.7.0"
+coreKtx = "1.13.1"
+activityKtx = "1.9.2"
+lifecycle = "2.8.7"
+
+[libraries]
+# CameraX
+camerax-camera2 = { module = "androidx.camera:camera-camera2", version.ref = "camerax" }
+camerax-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camerax" }
+camerax-view = { module = "androidx.camera:camera-view", version.ref = "camerax" }
+# LiteRT (Google Maven) — Interpreter + GPU delegate, 1.4.2 line.
+litert = { module = "com.google.ai.edge.litert:litert", version.ref = "litert" }
+litert-gpu = { module = "com.google.ai.edge.litert:litert-gpu", version.ref = "litert" }
+# OpenCV (Maven Central).
+opencv = { module = "org.opencv:opencv", version.ref = "opencv" }
+# Kotlin coroutines.
+coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+# AndroidX.
+appcompat = { module = "androidx.appcompat:appcompat", version.ref = "appcompat" }
+core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+activity-ktx = { module = "androidx.activity:activity-ktx", version.ref = "activityKtx" }
+lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "lifecycle" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
