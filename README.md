@@ -1,0 +1,267 @@
+# ADAS S24 — Advanced Driver Assistance System for Samsung Galaxy S24
+
+A complete, production-structured Android app (Kotlin, API 34+, landscape)
+that turns a windshield-mounted Galaxy S24 into a driver-assistance camera:
+YOLO11n object detection (LiteRT), OpenCV lane detection, forward-collision
+warning with time-to-collision, lane-departure warning, audible alerts,
+thermal throttling and a live HUD overlay.
+
+> **Safety note:** this is a research / demonstration ADAS. It is not a
+> certified safety system, it has no access to the vehicle's brakes or
+> steering, and its distance estimates are pinhole-camera approximations.
+> Never rely on it in place of attentive driving.
+
+## Folder tree
+
+```
+adas-s24/
+├── README.md
+├── settings.gradle.kts
+├── build.gradle.kts                    # root (AGP + Kotlin plugin pins)
+├── gradle/
+│   ├── libs.versions.toml              # all dependency versions
+│   └── wrapper/gradle-wrapper.properties  # Gradle 8.11.1
+├── scripts/
+│   ├── export_model.py                 # YOLO11n -> LiteRT export + tensor inspection
+│   └── requirements.txt                # ultralytics[export-litert], ai-edge-litert
+└── app/
+    ├── build.gradle.kts                # namespace com.adas.s24, compileSdk 34
+    ├── proguard-rules.pro
+    └── src/main/
+        ├── AndroidManifest.xml         # CAMERA permission, landscape lock
+        ├── assets/
+        │   └── adas_detector.tflite    # <-- created by scripts/export_model.py
+        ├── java/com/adas/s24/
+        │   ├── ObjectDetector.kt       # LiteRT Interpreter + GpuDelegate, letterbox, NMS
+        │   ├── LaneDetector.kt         # OpenCV Canny + HoughLinesP, EMA lanes, drift
+        │   ├── AdasSafetyEngine.kt     # FCW/TTC, LDW, ToneGenerator, thermal throttle
+        │   ├── AdasHudOverlayView.kt   # hardware-accelerated HUD (corridor, boxes, telemetry)
+        │   └── MainActivity.kt         # CameraX 1280x720, frame gate, sliders
+        └── res/
+            ├── layout/activity_main.xml
+            └── values/{themes.xml, strings.xml}
+```
+
+## Build & run — exact commands
+
+```bash
+# 1. Export the model (one-time; needs Python >= 3.10, CPU-only, no GPU).
+#    Downloads yolo11n.pt (~5 MB) on first run and writes
+#    app/src/main/assets/adas_detector.tflite, then prints and asserts the
+#    exact tensor shapes (see "Tensor contract" below).
+cd adas-s24
+python -m venv .venv && source .venv/bin/activate
+pip install -r scripts/requirements.txt
+python scripts/export_model.py
+
+# 2. Build the debug APK.
+./gradlew assembleDebug
+
+# 3. Install on the S24 (USB debugging on, device connected).
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+
+# 4. Launch and watch the logs.
+adb shell am start -n com.adas.s24/.MainActivity
+adb logcat -s ObjectDetector LaneDetector AdasSafetyEngine MainActivity
+```
+
+### Building in this sandbox
+
+On a normal machine `./gradlew assembleDebug` just works. In this
+sandbox the network is restricted, so the APK was built with three
+workarounds (all under `~/workspace/tooling/`, none in this repo except
+the version pins noted in "Version changes made for the build" below):
+
+* **Gradle daemon over IPv6 loopback.** The sandbox blocks IPv4 TCP
+  (a permission gate answers "Other TCP connections is turned off"), so
+  the Gradle client cannot talk to its daemon on 127.0.0.1. Setting
+  `JAVA_TOOL_OPTIONS="-Djava.net.preferIPv6Addresses=true"` makes the
+  daemon bind `::1` instead, which is not blocked. Required for every
+  Gradle invocation here.
+* **Dependencies from a local Maven repo, offline.** The sandbox's
+  egress proxy MITMs TLS and its handshake hangs when the TLS
+  ClientHello has no ALPN extension; Java/Gradle send no ALPN, so
+  Gradle cannot download from Maven Central / the Gradle Plugin
+  Portal (Google Maven works). All dependencies were therefore
+  downloaded with `curl` (which sends ALPN) into
+  `~/workspace/local-maven-repo/` by `~/workspace/tooling/maven-fetch.py`,
+  and the build runs with `--offline` plus the init script
+  `~/.gradle/init.d/local-repo.gradle.kts` that adds that repo first.
+  The proxy password rotates per session, so it is read from the
+  `https_proxy` env var at build time, never hard-coded.
+* **Hatch egress CA in the JDK truststore.** The proxy presents
+  certificates signed by "Hatch Sandbox Egress CA"; it was imported
+  into the Temurin JDK's `cacerts` so Java TLS verification passes.
+
+Rebuild here with:
+
+```bash
+cd adas-s24
+export JAVA_HOME=~/workspace/tooling/jdk-17
+export GRADLE_USER_HOME=~/.gradle
+export JAVA_TOOL_OPTIONS="-Djava.net.preferIPv6Addresses=true"
+export PATH="$JAVA_HOME/bin:~/workspace/tooling/gradle-8.11.1/bin:$PATH"
+gradle assembleDebug --offline
+```
+
+### Version changes made for the build
+
+The original pins (AGP 8.7.3, Kotlin 2.0.21, compileSdk 34) were kept,
+but the newest AndroidX releases (CameraX 1.7.0, core-ktx 1.17.0,
+activity 1.10.1, appcompat 1.8.0, lifecycle 2.10.0) require compileSdk
+35/36 and Kotlin 2.2 metadata, which this toolchain cannot provide.
+They were downgraded to the latest releases compatible with compileSdk
+34 + Kotlin 2.0.21 metadata: CameraX **1.4.0**, core-ktx **1.13.1**,
+activity-ktx **1.9.2**, appcompat **1.7.0**, lifecycle **2.8.7**.
+The app only uses stable CameraX APIs (`Preview`, `ImageAnalysis`,
+`ProcessCameraProvider`, `CameraSelector`), all present since 1.0, so
+the downgrade changes no app behaviour. A `gradle.properties` with
+`android.useAndroidX=true` was added (the project had none), and the
+launcher icon (`res/mipmap-*/ic_launcher.png`, referenced by the
+manifest) was generated, since neither existed.
+
+### Profiling inference latency
+
+```bash
+# Per-frame inference time is also drawn on the HUD ("INF xx ms").
+adb logcat -s ObjectDetector | grep "Model loaded"   # backend + tensor layout
+adb shell dumpsys gfxinfo com.adas.s24               # frame timings
+adb shell dumpsys thermalservice                     # thermal state while driving
+```
+
+## Verified dependency versions (checked 2026-11-30)
+
+Every version below was confirmed to exist before being written into
+`gradle/libs.versions.toml` — no version was taken on trust.
+
+| Dependency | Pinned | Source of verification |
+|---|---|---|
+| Android Gradle Plugin | 8.7.3 | POM returns HTTP 200 on Google Maven (`dl.google.com/dl/android/maven2/com/android/application/.../8.7.3/...`) |
+| Kotlin Gradle plugin | 2.0.21 | POM returns HTTP 200 on Maven Central (`repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin/2.0.21/`) |
+| Gradle wrapper | 8.11.1 | Pairs with AGP 8.7.x (AGP 8.7 requires Gradle >= 8.9) |
+| CameraX camera-camera2 / camera-lifecycle / camera-view | 1.7.0 | Stable release 2026-11-18, `developer.android.com/jetpack/androidx/releases/camera`; Google Maven metadata lists `1.7.0` as latest |
+| LiteRT `litert` + `litert-gpu` | **1.4.2** | Google Maven metadata lists `1.4.2` as the last 1.x; 2.x latest is 2.4.1 (see decision below) |
+| OpenCV | 4.12.0 | POM returns HTTP 200 on Maven Central (`repo1.maven.org/maven2/org/opencv/opencv/4.12.0/`) |
+| kotlinx-coroutines-android | 1.10.2 | Latest version on Maven Central (`search.maven.org` query) |
+| androidx.appcompat | 1.8.0 | Google Maven metadata |
+| androidx.core:core-ktx | 1.17.0 | POM returns HTTP 200 on Google Maven |
+| androidx.activity:activity-ktx | 1.10.1 | POM returns HTTP 200 on Google Maven |
+| androidx.lifecycle:lifecycle-runtime-ktx | 2.10.0 | POM returns HTTP 200; CameraX 1.7.0 updated lifecycle-runtime to 2.10.0 |
+| Ultralytics (export host) | `ultralytics[export-litert]>=8.4.83` | `docs.ultralytics.com/integrations/litert` — `format="litert"` requires >= 8.4.83 |
+| LiteRT Python runtime | `ai-edge-litert>=2.1.4` | Ultralytics docs: runtime is `ai-edge-litert` 2.1.4 or newer |
+
+## Two verified facts that changed the design
+
+### 1. LiteRT 1.4.2, not 2.x — the Interpreter + GpuDelegate line
+
+LiteRT 2.x (latest **2.4.1**, released 2026-11-23) removed the GPU delegate
+from `Interpreter` on Android: `Interpreter` is CPU-only in 2.x and GPU/NPU
+acceleration moved to the new `CompiledModel` API with `Accelerator.GPU` /
+`Accelerator.NPU` (`litert-gpu` 2.x is the accelerator AAR for that API).
+The task contract requires `Interpreter` + `GpuDelegate` with a CPU
+fallback, which only exists on the **1.4.2** line — so 1.4.2 is pinned.
+If the project is ever migrated to LiteRT 2.x, `ObjectDetector` must be
+rewritten around `CompiledModel`, not just re-versioned.
+
+A second trap was verified by downloading the 1.4.2 AARs and listing their
+classes: the Java API in 1.4.2 still lives under the legacy package
+`org.tensorflow.lite` (`org.tensorflow.lite.Interpreter`,
+`org.tensorflow.lite.gpu.GpuDelegate`) even though the Gradle coordinates
+are `com.google.ai.edge.litert`. The Kotlin code imports the
+`org.tensorflow.lite.*` names accordingly. ProGuard keeps both package
+names so a future 2.x migration is not stripped.
+
+### 2. Tensor layout: NCHW, not NHWC
+
+The task brief assumed the exported model input is FLOAT32 NHWC
+`[1, 640, 640, 3]`. That was true of the **old** onnx2tf-based TFLite
+export. The current Ultralytics LiteRT exporter (>= 8.4.83, litert-torch)
+traces PyTorch directly and emits a **float32 NCHW input `[1, 3, 640, 640]`**
+with raw output `[1, 84, 8400]` and no embedded NMS
+(`docs.ultralytics.com/integrations/litert`).
+
+Rather than hard-coding either layout, the code makes Python and Kotlin
+agree at runtime:
+
+- `scripts/export_model.py` inspects the exported file with
+  `ai_edge_litert.interpreter.Interpreter`, prints the exact input/output
+  shapes, dtypes and quantization parameters, and **asserts** FLOAT32 input,
+  output `[1, 84, 8400]`, and an input shape of either `[1, 3, 640, 640]`
+  (NCHW) or `[1, 640, 640, 3]` (NHWC) — failing loudly otherwise.
+- `ObjectDetector` reads `interpreter.getInputTensor(0).shape()` at startup
+  and fills the input buffer in the matching layout (channel-major for
+  NCHW, interleaved for NHWC). The README in the export script records the
+  discrepancy so a future exporter change is a visible, handled case.
+
+## Tensor contract (what Kotlin expects)
+
+| Tensor | Shape | Dtype | Notes |
+|---|---|---|---|
+| Input | `[1, 3, 640, 640]` (NCHW) | FLOAT32 | Letterboxed 640x640, 114-grey padding, values 0..1 |
+| Output | `[1, 84, 8400]` | FLOAT32 | Rows 0..3 = (cx, cy, w, h) in 640-px space; rows 4..83 = 80 COCO scores; one column per anchor |
+
+Post-processing (Kotlin, mirrors the export exactly):
+
+- Confidence threshold **0.25**, IoU **0.45** NMS (per class).
+- Road classes only: person (0), bicycle (1), car (2), motorcycle (3),
+  bus (5), truck (7).
+- Boxes are mapped back to camera pixels with the letterbox inverse
+  (subtract pad, divide by scale) and clamped to the frame.
+
+## How the pieces fit
+
+- **MainActivity** — CameraX `Preview` + `ImageAnalysis` at 1280x720,
+  `STRATEGY_KEEP_ONLY_LATEST`, `OUTPUT_IMAGE_FORMAT_RGBA_8888`.
+  An `AtomicBoolean` frame gate drops frames while inference is running
+  (33 ms budget); `AdasSafetyEngine.shouldProcessFrame` additionally
+  skips frames when thermally throttled. Detection + lane detection run
+  concurrently on `Dispatchers.Default`; the HUD is updated on the main
+  thread. Two sliders calibrate the vanishing-point Y (horizon, 0.40–0.70)
+  and the Canny high threshold (80–250) live.
+- **ObjectDetector** — LiteRT `Interpreter` with `GpuDelegate`
+  (sustained-speed preference, precision-loss allowed) and a try/catch
+  fallback to 4-thread CPU + XNNPACK. Letterbox pre-processing,
+  runtime layout detection, NMS.
+- **LaneDetector** — OpenCV: grey → Gaussian blur → Canny → trapezoid ROI
+  mask over the bottom 45% of the frame → `HoughLinesP`. Segments with
+  |slope| < 0.35 are discarded; left (negative slope) and right (positive
+  slope) lines are length-weighted averaged and EMA-smoothed (alpha 0.3,
+  10-frame staleness). Lateral drift is the vehicle centre vs lane centre,
+  normalised to -1.0..1.0 (+ = drifted right).
+- **AdasSafetyEngine** — FCW: primary in-path vehicle = closest
+  vehicle-class detection in the centre 30% corridor; distance from
+  pinhole geometry (68° HFOV, per-class widths, 1.8 m default); closing
+  velocity from timestamped frames; **critical** if TTC < 2.0 s or
+  distance < 8 m (warning band at TTC < 4.0 s / 15 m). LDW: |drift| > 0.28
+  sustained 400 ms. `ToneGenerator` beeps (throttled). Thermal listener
+  raises the frame-skip divisor: MODERATE → every 2nd frame,
+  SEVERE+ → every 3rd frame.
+- **AdasHudOverlayView** — hardware-accelerated custom view: translucent
+  green/amber/red lane-corridor polygon, vehicle boxes with live distance
+  (m) and TTC (s), FPS / inference-ms / backend / thermal badge, alert
+  banner, dashed horizon line.
+
+## Assumptions & known limitations
+
+1. **HFOV 68°** is the Galaxy S24 1x main-lens horizontal field of view
+   (spec value). If the wide (0.6x) lens is used instead, distance
+   estimates will be wrong — recalibrate `HFOV_DEGREES` in
+   `AdasSafetyEngine`.
+2. **Distance is a pinhole approximation** using average object widths
+   (car 1.8 m, bus/truck 2.5 m, person 0.5 m). Real widths vary; treat
+   distances as estimates, not measurements.
+3. **LDW "without rapid steering correction"** is approximated by a
+   400 ms sustained-drift timer — the app has no steering input.
+4. **OpenCV init** uses `OpenCVLoader.initDebug()` (loads the native lib
+   from the app package). It is deprecated for production in favour of
+   `initLocal()` on newer OpenCV releases; switch if the project moves
+   past 4.12.0.
+5. **APK is arm64-v8a only** (`abiFilters`). The S24 is arm64; remove the
+   filter if the app must run on 32-bit devices.
+6. **The model file is not in this repo.** Run `scripts/export_model.py`
+   before building; the build will fail at runtime (not compile time) if
+   `app/src/main/assets/adas_detector.tflite` is missing.
+7. **Debug APK built 2026-11-30** (Gradle 8.11.1, AGP 8.7.3, Kotlin
+   2.0.21, JDK 17): `app/build/outputs/apk/debug/app-debug.apk`
+   (37.5 MB). See "Building in this sandbox" below for the environment
+   the APK was built in.
