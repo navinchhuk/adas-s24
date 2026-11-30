@@ -1,0 +1,329 @@
+package com.adas.s24
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
+import android.util.Size
+import android.view.WindowManager
+import android.widget.SeekBar
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.adas.s24.databinding.ActivityMainBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Main activity: binds CameraX Preview + ImageAnalysis, runs the LiteRT
+ * object detector and the OpenCV lane detector concurrently on background
+ * dispatchers, and pushes telemetry to [AdasHudOverlayView].
+ *
+ * Camera pipeline:
+ *  - 1280x720, `STRATEGY_KEEP_ONLY_LATEST`, `OUTPUT_IMAGE_FORMAT_RGBA_8888`
+ *    (no manual YUV->RGB conversion).
+ *  - An [AtomicBoolean] frame gate drops incoming frames cleanly while an
+ *    inference is still running (target budget: 33 ms / frame).
+ *  - [AdasSafetyEngine.shouldProcessFrame] additionally skips frames when
+ *    the device is thermally throttled.
+ *
+ * The phone is expected to be windshield-mounted in landscape; the
+ * activity is locked to landscape in the manifest.
+ */
+class MainActivity : AppCompatActivity() {
+
+    companion object {
+        private const val TAG = "MainActivity"
+        private const val CAMERA_WIDTH = 1280
+        private const val CAMERA_HEIGHT = 720
+    }
+
+    private lateinit var binding: ActivityMainBinding
+
+    @Volatile
+    private var detector: ObjectDetector? = null
+    private lateinit var laneDetector: LaneDetector
+    private lateinit var safetyEngine: AdasSafetyEngine
+
+    private lateinit var cameraExecutor: ExecutorService
+    private val inferenceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** True while one frame is being processed; new frames are dropped. */
+    private val frameGate = AtomicBoolean(false)
+    private val frameIndex = AtomicLong(0L)
+
+    private var fpsEma = 0f
+    private var lastProcessedMs = 0L
+
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                startCamera()
+            } else {
+                binding.statusText.text = getString(R.string.camera_permission_required)
+                Toast.makeText(
+                    this,
+                    R.string.camera_permission_required,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        laneDetector = LaneDetector()
+        safetyEngine = AdasSafetyEngine(this)
+        cameraExecutor = Executors.newSingleThreadExecutor()
+
+        Log.i(TAG, "OpenCV ready=${laneDetector.isReady()}")
+        if (!laneDetector.isReady()) {
+            Toast.makeText(
+                this,
+                "OpenCV failed to initialise — lane detection disabled",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+
+        setupCalibrationSliders()
+
+        // Initialise the detector off the main thread (model mmap + delegate).
+        lifecycleScope.launch(Dispatchers.Default) {
+            try {
+                val det = ObjectDetector(this@MainActivity)
+                detector = det
+                withContext(Dispatchers.Main) {
+                    binding.statusText.text = getString(
+                        R.string.status_ready,
+                        det.backendLabel,
+                        if (laneDetector.isReady()) "OK" else "OFF"
+                    )
+                }
+                Log.i(TAG, "ObjectDetector ready (${det.backendLabel})")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to initialise ObjectDetector", e)
+                withContext(Dispatchers.Main) {
+                    binding.statusText.text = getString(R.string.status_detector_failed)
+                }
+            }
+        }
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            startCamera()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    /** Horizon (vanishing-point Y) and Canny-sensitivity calibration sliders. */
+    private fun setupCalibrationSliders() {
+        binding.horizonSeekBar.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?, progress: Int, fromUser: Boolean
+                ) {
+                    laneDetector.horizonYFraction = progress / 100f
+                    binding.horizonValue.text =
+                        getString(R.string.horizon_value, progress / 100f)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            }
+        )
+        binding.sensitivitySeekBar.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?, progress: Int, fromUser: Boolean
+                ) {
+                    laneDetector.cannyHighThreshold = progress.toDouble()
+                    binding.sensitivityValue.text =
+                        getString(R.string.sensitivity_value, progress)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            }
+        )
+    }
+
+    private fun startCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener(
+            {
+                val cameraProvider = cameraProviderFuture.get()
+
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(binding.previewView.surfaceProvider)
+                }
+
+                val imageAnalysis = ImageAnalysis.Builder()
+                    .setTargetResolution(Size(CAMERA_WIDTH, CAMERA_HEIGHT))
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .build()
+                    .also { analysis ->
+                        analysis.setAnalyzer(cameraExecutor, ::analyzeFrame)
+                    }
+
+                try {
+                    cameraProvider.unbindAll()
+                    cameraProvider.bindToLifecycle(
+                        this,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        imageAnalysis
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "Camera binding failed", e)
+                    binding.statusText.text = getString(R.string.status_camera_failed)
+                }
+            },
+            ContextCompat.getMainExecutor(this)
+        )
+    }
+
+    /**
+     * CameraX analyser (runs on [cameraExecutor]). Copies the RGBA frame to
+     * a [Bitmap], then hands inference to [inferenceScope]. The frame gate
+     * drops the frame if the previous inference is still running, and the
+     * thermal throttle skips frames when the device is hot.
+     */
+    private fun analyzeFrame(imageProxy: ImageProxy) {
+        val frameIdx = frameIndex.incrementAndGet()
+        if (!safetyEngine.shouldProcessFrame(frameIdx)) {
+            imageProxy.close()
+            return
+        }
+        if (!frameGate.compareAndSet(false, true)) {
+            // Inference is still busy (> 33 ms budget) — drop cleanly.
+            imageProxy.close()
+            return
+        }
+        val det = detector
+        if (det == null) {
+            frameGate.set(false)
+            imageProxy.close()
+            return
+        }
+
+        val bitmap = imageProxyToBitmap(imageProxy)
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        imageProxy.close()
+
+        inferenceScope.launch {
+            var rotated: Bitmap? = null
+            try {
+                rotated = rotateBitmapIfNeeded(bitmap, rotation)
+                val (detections, inferenceMs) = det.detect(rotated)
+                val laneResult = laneDetector.detect(rotated)
+                val now = SystemClock.elapsedRealtime()
+                val safetyState = safetyEngine.update(
+                    detections, laneResult, rotated.width, now
+                )
+
+                // FPS as an exponential moving average over processed frames.
+                if (lastProcessedMs > 0L) {
+                    val dt = (now - lastProcessedMs).coerceAtLeast(1L)
+                    val instantFps = 1000f / dt
+                    fpsEma = if (fpsEma <= 0f) instantFps
+                    else 0.9f * fpsEma + 0.1f * instantFps
+                }
+                lastProcessedMs = now
+
+                withContext(Dispatchers.Main) {
+                    binding.hudOverlay.update(
+                        safetyState = safetyState,
+                        laneResult = laneResult,
+                        fps = fpsEma,
+                        inferenceMs = inferenceMs,
+                        backendLabel = det.backendLabel,
+                        frameWidth = rotated.width,
+                        frameHeight = rotated.height
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Frame processing failed", e)
+            } finally {
+                if (rotated != null && rotated !== bitmap && !rotated.isRecycled) {
+                    rotated.recycle()
+                }
+                if (!bitmap.isRecycled) bitmap.recycle()
+                frameGate.set(false)
+            }
+        }
+    }
+
+    /** Copies an RGBA_8888 [ImageProxy] plane into a Bitmap (stride-safe). */
+    private fun imageProxyToBitmap(imageProxy: ImageProxy): Bitmap {
+        val width = imageProxy.width
+        val height = imageProxy.height
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val plane = imageProxy.planes[0]
+        val buffer = plane.buffer
+        if (plane.rowStride == width * 4) {
+            buffer.rewind()
+            bitmap.copyPixelsFromBuffer(buffer)
+        } else {
+            // Row stride has padding: copy row by row.
+            val tmp = ByteBuffer.allocateDirect(width * height * 4)
+            val row = ByteArray(width * 4)
+            for (y in 0 until height) {
+                buffer.position(y * plane.rowStride)
+                buffer.get(row)
+                tmp.put(row)
+            }
+            tmp.rewind()
+            bitmap.copyPixelsFromBuffer(tmp)
+        }
+        return bitmap
+    }
+
+    private fun rotateBitmapIfNeeded(src: Bitmap, rotationDegrees: Int): Bitmap {
+        if (rotationDegrees == 0) return src
+        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        inferenceScope.cancel()
+        try {
+            detector?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            laneDetector.release()
+        } catch (_: Exception) {
+        }
+        try {
+            safetyEngine.release()
+        } catch (_: Exception) {
+        }
+        if (::cameraExecutor.isInitialized) cameraExecutor.shutdown()
+    }
+}
