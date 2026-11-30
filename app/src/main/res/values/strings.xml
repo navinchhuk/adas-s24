@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ADAS S24</string>
+
+    <string name="camera_permission_required">Camera permission is required for ADAS to work.</string>
+
+    <string name="horizon_label">Horizon (vanishing point Y):</string>
+    <string name="horizon_default">0.55</string>
+    <string name="horizon_value">%.2f</string>
+
+    <string name="sensitivity_label">Lane sensitivity (Canny high):</string>
+    <string name="sensitivity_default">150</string>
+    <string name="sensitivity_value">%d</string>
+
+    <string name="status_starting">Starting ADAS…</string>
+    <string name="status_ready">Ready — %1$s · OpenCV %2$s</string>
+    <string name="status_detector_failed">Detector failed to start — check the model file (see logcat).</string>
+    <string name="status_camera_failed">Camera failed to start — check permissions and retry.</string>
+</resources>
