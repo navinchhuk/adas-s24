@@ -1,0 +1,12 @@
+# Python dependencies for scripts/export_model.py
+# Requires Python >= 3.10 on Linux x86-64 or macOS (Apple silicon).
+# The LiteRT export runs on CPU; no GPU is needed for export.
+#
+# Verified against Ultralytics docs (docs.ultralytics.com/integrations/litert):
+#   - format="litert" requires Ultralytics >= 8.4.83
+#   - the LiteRT runtime requires ai-edge-litert >= 2.1.4
+#   - `ultralytics[export-litert]` pulls in litert-torch, ai-edge-litert
+#     and ai-edge-quantizer (no TensorFlow is involved).
+
+ultralytics[export-litert]>=8.4.83
+ai-edge-litert>=2.1.4
