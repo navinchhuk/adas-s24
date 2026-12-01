@@ -50,7 +50,10 @@ import kotlin.math.roundToInt
  *
  * ## Post-processing
  * Confidence >= 0.25, IoU 0.45 NMS (per class), road classes only:
- * person (0), bicycle (1), car (2), motorcycle (3), bus (5), truck (7).
+ * person (0), bicycle (1), car (2), motorcycle (3), bus (5), truck (7),
+ * traffic light (9), stop sign (11). v2.0.0 added classes 9 and 11 — no
+ * model re-export was needed, both are already in the [1, 84, 8400]
+ * output; only the class filter, labels and box colours changed.
  */
 class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
 
@@ -65,7 +68,43 @@ class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
         const val LETTERBOX_GRAY = 114
 
         /** Road classes only — everything else the model sees is ignored. */
-        val ROAD_CLASSES = setOf(0, 1, 2, 3, 5, 7)
+        val ROAD_CLASSES = setOf(0, 1, 2, 3, 5, 7, 9, 11)
+
+        /** Display labels for road classes (title case, for the HUD tags). */
+        val DISPLAY_LABELS = mapOf(
+            0 to "Person",
+            1 to "Bicycle",
+            2 to "Car",
+            3 to "Motorcycle",
+            5 to "Bus",
+            7 to "Truck",
+            9 to "Traffic light",
+            11 to "Stop sign"
+        )
+
+        /**
+         * Per-class HUD box colours (ARGB). These mirror the palette in
+         * res/values/colors.xml; this map is the single source of truth
+         * for detection colours, the XML file covers HUD chrome.
+         */
+        val CLASS_COLORS = mapOf(
+            0 to Color.rgb(255, 152, 0),   // person: orange
+            1 to Color.rgb(38, 166, 154),  // bicycle: teal
+            2 to Color.rgb(33, 150, 243),  // car: blue
+            3 to Color.rgb(76, 175, 80),   // motorcycle: green
+            5 to Color.rgb(156, 39, 176),  // bus: purple
+            7 to Color.rgb(126, 87, 194),  // truck: deep purple
+            9 to Color.rgb(255, 193, 7),   // traffic light: amber
+            11 to Color.rgb(244, 67, 54)   // stop sign: red
+        )
+
+        /** Human-readable HUD label for a COCO class id. */
+        fun displayLabelFor(classId: Int): String =
+            DISPLAY_LABELS[classId] ?: COCO_LABELS.getOrNull(classId) ?: "object"
+
+        /** HUD box colour for a COCO class id. */
+        fun colorFor(classId: Int): Int =
+            CLASS_COLORS[classId] ?: Color.rgb(76, 175, 80)
 
         val COCO_LABELS = arrayOf(
             "person", "bicycle", "car", "motorcycle", "airplane", "bus",
@@ -287,7 +326,7 @@ class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
             )
             if (rect.width() < 4f || rect.height() < 4f) continue
             candidates.add(
-                Detection(bestClass, COCO_LABELS[bestClass], bestScore, rect)
+                Detection(bestClass, displayLabelFor(bestClass), bestScore, rect)
             )
         }
         return nonMaxSuppression(candidates)

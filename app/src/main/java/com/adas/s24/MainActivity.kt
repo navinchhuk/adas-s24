@@ -62,6 +62,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var detector: ObjectDetector? = null
     private lateinit var laneDetector: LaneDetector
+    private lateinit var crosswalkDetector: CrosswalkDetector
     private lateinit var safetyEngine: AdasSafetyEngine
 
     private lateinit var cameraExecutor: ExecutorService
@@ -95,10 +96,15 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         laneDetector = LaneDetector()
+        crosswalkDetector = CrosswalkDetector()
         safetyEngine = AdasSafetyEngine(this)
         cameraExecutor = Executors.newSingleThreadExecutor()
 
-        Log.i(TAG, "OpenCV ready=${laneDetector.isReady()}")
+        Log.i(
+            TAG,
+            "OpenCV ready=${laneDetector.isReady()}, " +
+                "crosswalk ready=${crosswalkDetector.isReady()}"
+        )
         if (!laneDetector.isReady()) {
             Toast.makeText(
                 this,
@@ -241,9 +247,10 @@ class MainActivity : AppCompatActivity() {
                 rotated = rotateBitmapIfNeeded(bitmap, rotation)
                 val (detections, inferenceMs) = det.detect(rotated)
                 val laneResult = laneDetector.detect(rotated)
+                val crosswalkResult = crosswalkDetector.detect(rotated)
                 val now = SystemClock.elapsedRealtime()
                 val safetyState = safetyEngine.update(
-                    detections, laneResult, rotated.width, now
+                    detections, laneResult, rotated.width, now, crosswalkResult
                 )
 
                 // FPS as an exponential moving average over processed frames.
@@ -263,7 +270,8 @@ class MainActivity : AppCompatActivity() {
                         inferenceMs = inferenceMs,
                         backendLabel = det.backendLabel,
                         frameWidth = rotated.width,
-                        frameHeight = rotated.height
+                        frameHeight = rotated.height,
+                        crosswalk = crosswalkResult
                     )
                 }
             } catch (e: Exception) {
@@ -318,6 +326,10 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             laneDetector.release()
+        } catch (_: Exception) {
+        }
+        try {
+            crosswalkDetector.release()
         } catch (_: Exception) {
         }
         try {

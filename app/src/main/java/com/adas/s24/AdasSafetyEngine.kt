@@ -33,6 +33,19 @@ import kotlin.math.tan
  * correction" is approximated by the sustained-drift timer: a brief
  * excursion that corrects itself within 400 ms does not alert.)
  *
+ * ## v2.0.0 — road-sign, traffic-light and crosswalk alerts
+ * - STOP_SIGN_AHEAD: nearest stop sign within 25 m -> WARNING, "Stop
+ *   sign ahead".
+ * - TRAFFIC_LIGHT_AHEAD: nearest traffic light within 30 m -> INFO,
+ *   "Traffic light ahead". Presence-only: the COCO-trained model cannot
+ *   tell a traffic light's colour (no colour classification), so no
+ *   red/green state is ever reported.
+ * - CROSSWALK_AHEAD: OpenCV zebra crossing within 20 m -> WARNING,
+ *   "Pedestrian crossing ahead — slow down".
+ * All alerts are exposed in [SafetyState.alerts]; [SafetyState.alertLevel]
+ * is the highest level among them (CRITICAL > WARNING > INFO > NONE).
+ * INFO alerts never beep.
+ *
  * ## Audio
  * Low-latency [ToneGenerator] beeps on STREAM_MUSIC, throttled so a
  * continuous hazard does not become a continuous tone.
@@ -66,6 +79,11 @@ class AdasSafetyEngine(context: Context) {
         const val LDW_DRIFT_THRESHOLD = 0.28f
         const val LDW_SUSTAIN_MS = 400L
 
+        /** v2.0.0 alert distances (nearest detection, pinhole estimate). */
+        const val STOP_SIGN_DISTANCE_M = 25.0f
+        const val TRAFFIC_LIGHT_DISTANCE_M = 30.0f
+        const val CROSSWALK_DISTANCE_M = 20.0f
+
         /** Centre 30% horizontal corridor that counts as "in path". */
         const val CORRIDOR_LEFT = 0.35f
         const val CORRIDOR_RIGHT = 0.65f
@@ -80,7 +98,9 @@ class AdasSafetyEngine(context: Context) {
             2 to 1.8f,   // car
             3 to 0.7f,   // motorcycle
             5 to 2.5f,   // bus
-            7 to 2.5f    // truck
+            7 to 2.5f,   // truck
+            9 to 0.35f,  // traffic light (housing width)
+            11 to 0.75f  // stop sign (octagon across)
         )
 
         private const val VELOCITY_EMA_ALPHA = 0.4f
@@ -89,7 +109,22 @@ class AdasSafetyEngine(context: Context) {
         private const val WARNING_BEEP_INTERVAL_MS = 1200L
     }
 
-    enum class AlertLevel { NONE, WARNING, CRITICAL }
+    /** Overall severity; INFO (v2) never beeps and never colours the corridor red/amber. */
+    enum class AlertLevel { NONE, INFO, WARNING, CRITICAL }
+
+    /** What triggered an alert. */
+    enum class AlertKind {
+        FCW, LDW, STOP_SIGN_AHEAD, TRAFFIC_LIGHT_AHEAD, CROSSWALK_AHEAD
+    }
+
+    /** One active alert, for the HUD banner / status pill. */
+    data class ActiveAlert(
+        val kind: AlertKind,
+        val level: AlertLevel,
+        val message: String,
+        /** Pinhole distance estimate (m); NaN when not applicable. */
+        val distanceMeters: Float
+    )
 
     data class SafetyState(
         val detections: List<ObjectDetector.Detection>,
@@ -98,6 +133,8 @@ class AdasSafetyEngine(context: Context) {
         val ttcSeconds: Float,
         val closingVelocityMs: Float,
         val alertLevel: AlertLevel,
+        /** All currently active alerts, highest severity first. */
+        val alerts: List<ActiveAlert>,
         val ldwActive: Boolean,
         val drift: Float,
         val thermalStatus: Int,
@@ -178,12 +215,14 @@ class AdasSafetyEngine(context: Context) {
      *
      * @param imageWidthPx width of the frame the boxes are measured in.
      * @param timestampMs  monotonic timestamp (SystemClock.elapsedRealtime()).
+     * @param crosswalk    v2 crosswalk result (null = detector unavailable).
      */
     fun update(
         detections: List<ObjectDetector.Detection>,
         laneResult: LaneDetector.LaneResult,
         imageWidthPx: Int,
-        timestampMs: Long
+        timestampMs: Long,
+        crosswalk: CrosswalkDetector.CrosswalkResult? = null
     ): SafetyState {
         val focalPx = (imageWidthPx / 2f) /
             tan(Math.toRadians(HFOV_DEGREES / 2.0)).toFloat()
@@ -242,8 +281,9 @@ class AdasSafetyEngine(context: Context) {
             false
         }
 
-        // --- Alert level ------------------------------------------------------
-        val alertLevel = when {
+        // --- Alert level + active alerts -------------------------------------
+        // FCW/LDW level first (unchanged v1 behaviour), then v2 alerts.
+        val baseLevel = when {
             primary != null &&
                 (ttc < TTC_CRITICAL_SECONDS || distance < HEADWAY_CRITICAL_METERS) ->
                 AlertLevel.CRITICAL
@@ -253,6 +293,98 @@ class AdasSafetyEngine(context: Context) {
             ldwActive -> AlertLevel.WARNING
             else -> AlertLevel.NONE
         }
+
+        val alerts = ArrayList<ActiveAlert>()
+        when (baseLevel) {
+            AlertLevel.CRITICAL -> alerts.add(
+                ActiveAlert(
+                    AlertKind.FCW, AlertLevel.CRITICAL,
+                    "Collision warning — brake!", distance
+                )
+            )
+            AlertLevel.WARNING -> {
+                if (primary != null) {
+                    alerts.add(
+                        ActiveAlert(
+                            AlertKind.FCW, AlertLevel.WARNING,
+                            "Vehicle ahead — slow down", distance
+                        )
+                    )
+                }
+                if (ldwActive) {
+                    alerts.add(
+                        ActiveAlert(
+                            AlertKind.LDW, AlertLevel.WARNING,
+                            "Lane departure — steer back", Float.NaN
+                        )
+                    )
+                }
+            }
+            else -> {
+                if (ldwActive) {
+                    alerts.add(
+                        ActiveAlert(
+                            AlertKind.LDW, AlertLevel.WARNING,
+                            "Lane departure — steer back", Float.NaN
+                        )
+                    )
+                }
+            }
+        }
+
+        // v2: nearest stop sign / traffic light (pinhole distances were
+        // filled in above for every detection).
+        val nearestStopSign = detections
+            .filter { it.classId == 11 }
+            .minByOrNull { it.distanceMeters }
+            ?.distanceMeters ?: Float.NaN
+        if (nearestStopSign.isFinite() && nearestStopSign <= STOP_SIGN_DISTANCE_M) {
+            alerts.add(
+                ActiveAlert(
+                    AlertKind.STOP_SIGN_AHEAD, AlertLevel.WARNING,
+                    "Stop sign ahead", nearestStopSign
+                )
+            )
+        }
+        val nearestTrafficLight = detections
+            .filter { it.classId == 9 }
+            .minByOrNull { it.distanceMeters }
+            ?.distanceMeters ?: Float.NaN
+        if (nearestTrafficLight.isFinite() &&
+            nearestTrafficLight <= TRAFFIC_LIGHT_DISTANCE_M
+        ) {
+            // Presence-only: the model cannot classify a traffic light's
+            // colour, so this never claims red or green.
+            alerts.add(
+                ActiveAlert(
+                    AlertKind.TRAFFIC_LIGHT_AHEAD, AlertLevel.INFO,
+                    "Traffic light ahead", nearestTrafficLight
+                )
+            )
+        }
+        if (crosswalk != null && crosswalk.present &&
+            crosswalk.distanceMeters.isFinite() &&
+            crosswalk.distanceMeters <= CROSSWALK_DISTANCE_M
+        ) {
+            alerts.add(
+                ActiveAlert(
+                    AlertKind.CROSSWALK_AHEAD, AlertLevel.WARNING,
+                    "Pedestrian crossing ahead — slow down",
+                    crosswalk.distanceMeters
+                )
+            )
+        }
+
+        // Highest severity wins: CRITICAL > WARNING > INFO > NONE.
+        val alertLevel = when {
+            baseLevel == AlertLevel.CRITICAL -> AlertLevel.CRITICAL
+            baseLevel == AlertLevel.WARNING ||
+                alerts.any { it.level == AlertLevel.WARNING } ->
+                AlertLevel.WARNING
+            alerts.any { it.level == AlertLevel.INFO } -> AlertLevel.INFO
+            else -> AlertLevel.NONE
+        }
+        val sortedAlerts = alerts.sortedByDescending { it.level.ordinal }
         maybeBeep(alertLevel)
 
         return SafetyState(
@@ -262,6 +394,7 @@ class AdasSafetyEngine(context: Context) {
             ttcSeconds = ttc,
             closingVelocityMs = closingVelocityEmaMs,
             alertLevel = alertLevel,
+            alerts = sortedAlerts,
             ldwActive = ldwActive,
             drift = drift,
             thermalStatus = thermalStatus,
@@ -272,8 +405,9 @@ class AdasSafetyEngine(context: Context) {
 
     /** Throttled beeps: critical = short rapid beeps, warning = one beep. */
     private fun maybeBeep(level: AlertLevel) {
-        if (level == AlertLevel.NONE) {
-            lastAlertLevel = AlertLevel.NONE
+        if (level == AlertLevel.NONE || level == AlertLevel.INFO) {
+            // INFO alerts are silent by design (presence-only, no action).
+            lastAlertLevel = level
             return
         }
         val now = SystemClock.elapsedRealtime()
