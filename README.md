@@ -11,6 +11,63 @@ thermal throttling and a live HUD overlay.
 > steering, and its distance estimates are pinhole-camera approximations.
 > Never rely on it in place of attentive driving.
 
+## v3.2.0 — What's new
+
+* **Traffic lights are now actually visible.** Two changes, because
+  the v3.1.0 indicator failed in two ways. (1) The detector was
+  missing realistic lights: the shipped `.tflite` was re-run on
+  13 real photos and close lights score 0.84–0.91, but
+  driving-distance lights score only 0.20–0.24 — just under the
+  0.25 threshold — so the app showed nothing at the distance that
+  matters (a distant red in fog 0.234, an aerial intersection
+  0.243, a busy junction 0.233). Streets with no lights at all
+  score nothing above 0.10, so class 9 (traffic light) now uses
+  its own **0.18** confidence threshold; everything else stays at
+  0.25. Very small/distant lights in a wide dusk shot still score
+  below 0.10 and will stay invisible — a YOLO11n small-object
+  limit, not a threshold choice. (2) Even when detected, the old
+  UI only put a small chip on the light itself. There is now a
+  **prominent traffic-light panel** under the telemetry, top-left:
+  a vertical three-lamp icon with the active lamp lit (glow) plus
+  a bold "RED LIGHT" / "GREEN LIGHT" / "YELLOW LIGHT" label and
+  the distance, for the nearest detected light. It is hidden when
+  no light is detected, so it never shows a stale state; a light
+  whose state is UNKNOWN shows the housing with no lamp lit and a
+  plain "TRAFFIC LIGHT" label. The box + chip and the "Red light
+  ahead" warning are unchanged.
+* **Speed-limit signs — NOT shipped: the model reads values
+  wrong.** The user approved loading the Danish checkpoint
+  `JakobJFL/yolov8-dk-Traffic-Signs` (19 classes, limits
+  30–120 km/h except 20/80, no licence stated), and it was
+  exported to `.tflite` (`[1, 23, 8400]`, boxes normalised 0..1
+  like the main model) and tested on real photos — but it
+  localises round signs well and **cannot tell the digits
+  apart**: a clear European round ZONE 30 sign is read as
+  speed-120 (0.78), a Netherlands board with 50 / 80-end / 100 /
+  120 is read as speed-40 (0.93), speed-30 and speed-60, and the
+  FP32 `.pt` gives the same wrong answers, so the checkpoint
+  itself is at fault, not the export. A wrong limit (120 in a 30
+  zone) is worse than no limit, so the exported model was **not**
+  wired in and was removed from `app/src/main/assets/` — this
+  release contains no sign model. The speed-limit plumbing from
+  v3.1.0 (`SPEED_LIMIT` / `OVER_SPEED_LIMIT` alerts, round limit
+  chip, sticky 8 s limit) stays in place, dormant, for a model
+  that actually reads values. What is needed next is a different
+  checkpoint (the most promising is the UK two-stage
+  `pgodlews/uk-traffic-signs-yolo11` — detector + crop classifier,
+  published metrics, AGPL-3.0 — or the MIT-licensed Turkish
+  `nezahatkorkmaz/traffic-sign-detection`, which only covers
+  limits 20 and 30). Loading any downloaded `.pt` can run code
+  if the file was tampered with, and the approval given covered
+  the Danish checkpoint only, so a different checkpoint needs a
+  fresh explicit approval from the user before it is loaded or
+  tested. Until then, speed-limit signs stay unrecognised — as
+  before, only stop signs and traffic lights work.
+* **Honest limits — light state.** Unchanged from v3.1.0: the
+  state classifier is a colour heuristic, and the yellow path is
+  still only validated synthetically (no real yellow-lit photo was
+  detected by the model). Tiny/distant lights may stay UNKNOWN.
+
 ## v3.1.0 — What's new
 
 * **Traffic-light state indicator.** The COCO model only sees a
@@ -162,6 +219,9 @@ adas-s24/
 │   └── wrapper/gradle-wrapper.properties  # Gradle 8.11.1
 ├── scripts/
 │   ├── export_model.py                 # YOLO11n -> LiteRT export + tensor inspection
+│   ├── export_sign_model.py            # Danish sign model export (v3.2.0: model
+│   │                                   # REJECTED after testing — reads values
+│   │                                   # wrong; see its docstring)
 │   └── requirements.txt                # ultralytics[export-litert], ai-edge-litert
 └── app/
     ├── build.gradle.kts                # namespace com.adas.s24, compileSdk 34
@@ -343,7 +403,9 @@ agree at runtime:
 
 Post-processing (Kotlin, mirrors the export exactly):
 
-- Confidence threshold **0.25**, IoU **0.45** NMS (per class).
+- Confidence threshold **0.25** (0.18 for traffic lights, class 9,
+  since v3.2.0 — realistic driving-distance lights score 0.20–0.24),
+  IoU **0.45** NMS (per class).
 - Road classes only: person (0), bicycle (1), car (2), motorcycle (3),
   bus (5), truck (7), traffic light (9), stop sign (11).
 - Boxes are mapped back to camera pixels with the letterbox inverse
