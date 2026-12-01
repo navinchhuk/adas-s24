@@ -86,16 +86,18 @@ class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
          * Per-class HUD box colours (ARGB). These mirror the palette in
          * res/values/colors.xml; this map is the single source of truth
          * for detection colours, the XML file covers HUD chrome.
+         * v3.0.0: muted (desaturated) so the boxes sit quietly on the
+         * Tesla-style dark theme instead of shouting in full saturation.
          */
         val CLASS_COLORS = mapOf(
-            0 to Color.rgb(255, 152, 0),   // person: orange
-            1 to Color.rgb(38, 166, 154),  // bicycle: teal
-            2 to Color.rgb(33, 150, 243),  // car: blue
-            3 to Color.rgb(76, 175, 80),   // motorcycle: green
-            5 to Color.rgb(156, 39, 176),  // bus: purple
-            7 to Color.rgb(126, 87, 194),  // truck: deep purple
-            9 to Color.rgb(255, 193, 7),   // traffic light: amber
-            11 to Color.rgb(244, 67, 54)   // stop sign: red
+            0 to Color.rgb(217, 154, 91),   // person: muted orange
+            1 to Color.rgb(95, 168, 160),   // bicycle: muted teal
+            2 to Color.rgb(122, 155, 214),  // car: muted steel blue
+            3 to Color.rgb(127, 169, 122),  // motorcycle: muted green
+            5 to Color.rgb(155, 126, 189),  // bus: muted purple
+            7 to Color.rgb(138, 123, 184),  // truck: muted deep purple
+            9 to Color.rgb(217, 164, 65),   // traffic light: muted amber
+            11 to Color.rgb(217, 93, 93)    // stop sign: muted red
         )
 
         /** Human-readable HUD label for a COCO class id. */

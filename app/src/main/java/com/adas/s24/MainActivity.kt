@@ -64,6 +64,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var laneDetector: LaneDetector
     private lateinit var crosswalkDetector: CrosswalkDetector
     private lateinit var safetyEngine: AdasSafetyEngine
+    private lateinit var speedTracker: SpeedTracker
 
     private lateinit var cameraExecutor: ExecutorService
     private val inferenceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -75,15 +76,36 @@ class MainActivity : AppCompatActivity() {
     private var fpsEma = 0f
     private var lastProcessedMs = 0L
 
-    private val cameraPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) {
+    /**
+     * Camera + location in one request. Location is optional: if it is
+     * denied the app still runs fully and the speed readout shows "--"
+     * (see [SpeedTracker]); only a denied camera blocks the app.
+     */
+    private val permissionsLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { results ->
+            val cameraGranted =
+                results[Manifest.permission.CAMERA] == true
+            val locationGranted =
+                results[Manifest.permission.ACCESS_FINE_LOCATION] == true
+            if (cameraGranted) {
                 startCamera()
             } else {
                 binding.statusText.text = getString(R.string.camera_permission_required)
                 Toast.makeText(
                     this,
                     R.string.camera_permission_required,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            if (locationGranted) {
+                speedTracker.start()
+            } else {
+                Log.i(TAG, "Location denied — speed readout shows \"--\"")
+                Toast.makeText(
+                    this,
+                    R.string.location_permission_denied,
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -98,6 +120,7 @@ class MainActivity : AppCompatActivity() {
         laneDetector = LaneDetector()
         crosswalkDetector = CrosswalkDetector()
         safetyEngine = AdasSafetyEngine(this)
+        speedTracker = SpeedTracker(this)
         cameraExecutor = Executors.newSingleThreadExecutor()
 
         Log.i(
@@ -136,13 +159,32 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            startCamera()
-        } else {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        // Camera is required; location (GPS speed) is optional — the
+        // app runs fully without it and the speed readout shows "--".
+        val missing = arrayOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ).filter {
+            ContextCompat.checkSelfPermission(this, it) !=
+                PackageManager.PERMISSION_GRANTED
         }
+        if (missing.isEmpty()) {
+            startCamera()
+            speedTracker.start()
+        } else {
+            permissionsLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // GPS may have been enabled / permission granted while away.
+        speedTracker.start()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        speedTracker.stop()
     }
 
     /** Horizon (vanishing-point Y) and Canny-sensitivity calibration sliders. */
@@ -271,7 +313,8 @@ class MainActivity : AppCompatActivity() {
                         backendLabel = det.backendLabel,
                         frameWidth = rotated.width,
                         frameHeight = rotated.height,
-                        crosswalk = crosswalkResult
+                        crosswalk = crosswalkResult,
+                        speedKmh = speedTracker.speedKmh
                     )
                 }
             } catch (e: Exception) {
@@ -320,6 +363,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         inferenceScope.cancel()
+        try {
+            speedTracker.stop()
+        } catch (_: Exception) {
+        }
         try {
             detector?.close()
         } catch (_: Exception) {

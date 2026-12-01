@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
 import androidx.core.content.ContextCompat
@@ -14,28 +15,34 @@ import kotlin.math.max
 /**
  * Hardware-accelerated HUD overlay drawn on top of the CameraX preview.
  *
- * v2.0.0 refresh — everything from v1 is kept, plus:
- *  - per-class box colours from [ObjectDetector.colorFor] (car blue,
- *    person orange, bus/truck purple, traffic light amber, stop sign
- *    red); stop-sign boxes carry a "STOP" tag;
- *  - pedestrian-crossing stripes drawn as a green striped polygon
- *    across the road (from [CrosswalkDetector]);
- *  - a top-right status pill: OK (green) / INFO (blue) / CAUTION
- *    (amber) / CRITICAL (red);
- *  - a bottom alert banner above the calibration panel showing the
- *    highest-priority alert message in plain text;
- *  - larger, more readable distance/TTC tags (18sp, taller label chips).
+ * v3.0.0 — Tesla-inspired redesign. Everything v2 drew is still here,
+ * restyled for a dark, minimal, Tesla-like driving visualisation:
+ *  - a large GPS speed readout (thin numerals, "KM/H" beneath) as the
+ *    visual anchor, top-left; "--" until the first GPS fix;
+ *  - lane rendering as thin elegant lines with a subtle glow, over a
+ *    faint translucent corridor band with crisp edges — Tesla blue when
+ *    clear, amber on warning, red on critical;
+ *  - bounding boxes as thin (2dp) rounded-corner outlines with small
+ *    clean label chips (class + distance), no heavy fills; per-class
+ *    colours are muted to sit quietly on the dark theme;
+ *  - an "ADAS" pill, top-right, styled like an autopilot state
+ *    indicator: Tesla blue when the system is active and healthy,
+ *    grey when degraded (thermal throttling), red on a critical alert,
+ *    amber on a warning;
+ *  - a single alert card — a clean dark card with a coloured left edge
+ *    (blue info / amber caution / red critical) and one clear line of
+ *    text — floating just above the calibration panel so it never
+ *    overlaps the sliders. (v2 drew the same message twice, top and
+ *    bottom; v3 keeps the one card.)
+ *  - telemetry (FPS, inference ms, backend, thermal badge, crosswalk
+ *    distance) is kept in full, but in smaller, quieter muted type
+ *    under the speed readout, with no background box.
  *
  * Still rendered, all scaled from camera-frame pixels to view pixels:
- *  - the lane corridor as a translucent polygon (green = clear,
- *    amber = warning, red = critical), plus the smoothed lane lines;
- *  - one bounding box per detection with a "label 12.3m TTC 2.1s" tag
+ *  - one bounding box per detection with a "label 12.3m TTC 2.1s" chip
  *    (the primary in-path vehicle gets a red/amber box, others use
  *    their per-class colour);
- *  - top-left telemetry: FPS, inference latency (ms), backend, thermal
- *    badge and throttle state (plus a crosswalk line when one is seen);
- *  - a centre alert banner when the safety engine reports a warning or
- *    a critical collision alert;
+ *  - pedestrian-crossing stripes as a muted-green striped polygon;
  *  - a dashed horizon line at the calibrated vanishing-point height.
  *
  * All state is set from [update], which copies the data under a lock and
@@ -59,7 +66,9 @@ class AdasHudOverlayView @JvmOverloads constructor(
         val throttleDivisor: Int,
         val alertLevel: AdasSafetyEngine.AlertLevel,
         val frameWidth: Int,
-        val frameHeight: Int
+        val frameHeight: Int,
+        /** GPS speed in km/h; NaN when there is no fix yet. */
+        val speedKmh: Float
     )
 
     private val lock = Any()
@@ -67,83 +76,104 @@ class AdasHudOverlayView @JvmOverloads constructor(
 
     private val density = resources.displayMetrics.density
 
-    // Palette from res/values/colors.xml.
-    private val okGreen = ContextCompat.getColor(context, R.color.hud_ok_green)
-    private val cautionAmber = ContextCompat.getColor(context, R.color.hud_caution_amber)
-    private val criticalRed = ContextCompat.getColor(context, R.color.hud_critical_red)
-    private val infoBlue = ContextCompat.getColor(context, R.color.hud_info_blue)
+    // Tesla palette from res/values/colors.xml.
+    private val teslaBlue = ContextCompat.getColor(context, R.color.tesla_blue)
+    private val cautionAmber =
+        ContextCompat.getColor(context, R.color.hud_caution_amber)
+    private val criticalRed =
+        ContextCompat.getColor(context, R.color.hud_critical_red)
+    private val stateGray = ContextCompat.getColor(context, R.color.hud_state_gray)
+    private val textPrimary =
+        ContextCompat.getColor(context, R.color.hud_text_primary)
+    private val textMuted = ContextCompat.getColor(context, R.color.hud_text_muted)
     private val crosswalkGreen =
         ContextCompat.getColor(context, R.color.crosswalk_green)
     private val labelBgColor = ContextCompat.getColor(context, R.color.hud_label_bg)
-    private val telemetryBgColor =
-        ContextCompat.getColor(context, R.color.hud_telemetry_bg)
-    private val bannerBgCritical =
-        ContextCompat.getColor(context, R.color.hud_banner_bg_critical)
-    private val bannerBgWarning =
-        ContextCompat.getColor(context, R.color.hud_banner_bg_warning)
-    private val bannerBgInfo =
-        ContextCompat.getColor(context, R.color.hud_banner_bg_info)
+    private val bannerBgColor = ContextCompat.getColor(context, R.color.hud_banner_bg)
+    private val corridorFillBlue =
+        ContextCompat.getColor(context, R.color.hud_corridor_fill)
 
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    /** Big thin speed numerals, Tesla-style. */
+    private val speedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = textPrimary
+        textSize = 76f * density
+        typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+    }
+    private val speedUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = textMuted
+        textSize = 15f * density
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        letterSpacing = 0.14f
+    }
+    /** Quiet telemetry type under the speed readout. */
+    private val telemetryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = textMuted
+        textSize = 13.5f * density
+        style = Paint.Style.FILL
+    }
+    private val labelTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 18f * density
+        textSize = 14f * density
         style = Paint.Style.FILL
     }
     private val pillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 17f * density
+        textSize = 15f * density
         style = Paint.Style.FILL
         isFakeBoldText = true
         textAlign = Paint.Align.CENTER
     }
     private val labelBgPaint = Paint().apply { color = labelBgColor }
-    private val telemetryBgPaint = Paint().apply { color = telemetryBgColor }
     private val boxPaint = Paint().apply {
         style = Paint.Style.STROKE
-        strokeWidth = 3.5f * density
+        strokeWidth = 2f * density
     }
     private val lanePaint = Paint().apply {
         style = Paint.Style.STROKE
-        strokeWidth = 5f * density
+        strokeWidth = 2.5f * density
         strokeCap = Paint.Cap.ROUND
+    }
+    /** Wide, very faint pass under the lane lines: the subtle glow. */
+    private val laneGlowPaint = Paint().apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 9f * density
+        strokeCap = Paint.Cap.ROUND
+        alpha = 36
     }
     private val corridorPaint = Paint().apply { style = Paint.Style.FILL }
     private val crosswalkFillPaint = Paint().apply {
         style = Paint.Style.FILL
-        color = Color.argb(110, 76, 175, 80)
+        color = Color.argb(70, 111, 175, 123)
     }
     private val crosswalkStrokePaint = Paint().apply {
         style = Paint.Style.STROKE
-        strokeWidth = 3f * density
+        strokeWidth = 2f * density
         color = crosswalkGreen
     }
     private val horizonPaint = Paint().apply {
-        color = Color.argb(160, 255, 255, 255)
+        color = Color.argb(110, 255, 255, 255)
         style = Paint.Style.STROKE
-        strokeWidth = 2f * density
-        pathEffect = android.graphics.DashPathEffect(floatArrayOf(18f, 14f), 0f)
+        strokeWidth = 1.5f * density
+        pathEffect = android.graphics.DashPathEffect(floatArrayOf(14f, 10f), 0f)
     }
-    private val bannerPaint = Paint().apply {
+    private val bannerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 30f * density
+        textSize = 19f * density
         style = Paint.Style.FILL
-        textAlign = Paint.Align.CENTER
-        isFakeBoldText = true
     }
-    private val bannerBgPaint = Paint().apply { style = Paint.Style.FILL }
-    private val bottomBannerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 20f * density
+    private val bannerBgPaint = Paint().apply {
         style = Paint.Style.FILL
-        textAlign = Paint.Align.CENTER
-        isFakeBoldText = true
+        color = bannerBgColor
     }
+    private val bannerEdgePaint = Paint().apply { style = Paint.Style.FILL }
     private val pillBgPaint = Paint().apply { style = Paint.Style.FILL }
 
     private val corridorPath = Path()
     private val labelRect = RectF()
     private val boxRect = RectF()
     private val pillRect = RectF()
+    private val cardRect = RectF()
+    private val edgeRect = RectF()
 
     init {
         // Hardware layer: the overlay is redrawn every frame.
@@ -158,7 +188,8 @@ class AdasHudOverlayView @JvmOverloads constructor(
         backendLabel: String,
         frameWidth: Int,
         frameHeight: Int,
-        crosswalk: CrosswalkDetector.CrosswalkResult? = null
+        crosswalk: CrosswalkDetector.CrosswalkResult? = null,
+        speedKmh: Float = Float.NaN
     ) {
         synchronized(lock) {
             state = OverlayState(
@@ -174,7 +205,8 @@ class AdasHudOverlayView @JvmOverloads constructor(
                 throttleDivisor = safetyState.throttleDivisor,
                 alertLevel = safetyState.alertLevel,
                 frameWidth = frameWidth,
-                frameHeight = frameHeight
+                frameHeight = frameHeight,
+                speedKmh = speedKmh
             )
         }
         postInvalidate()
@@ -191,12 +223,13 @@ class AdasHudOverlayView @JvmOverloads constructor(
         drawCrosswalk(canvas, s, scaleX, scaleY)
         drawDetections(canvas, s, scaleX, scaleY)
         drawHorizon(canvas, s)
+        drawSpeed(canvas, s)
         drawTelemetry(canvas, s)
-        drawStatusPill(canvas, s)
-        drawAlertBanner(canvas, s)
-        drawBottomBanner(canvas, s)
+        drawAdasPill(canvas, s)
+        drawAlertCard(canvas, s)
     }
 
+    /** Thin glowing lane lines over a faint corridor band. */
     private fun drawLaneCorridor(
         canvas: Canvas,
         s: OverlayState,
@@ -204,14 +237,20 @@ class AdasHudOverlayView @JvmOverloads constructor(
         scaleY: Float
     ) {
         val lane = s.lane ?: return
-        val (r, g, b) = when (s.alertLevel) {
-            AdasSafetyEngine.AlertLevel.CRITICAL -> Triple(244, 67, 54)
-            AdasSafetyEngine.AlertLevel.WARNING -> Triple(255, 152, 0)
-            // INFO and NONE both read as "road clear".
-            else -> Triple(76, 175, 80)
+        val lineColor = when (s.alertLevel) {
+            AdasSafetyEngine.AlertLevel.CRITICAL -> criticalRed
+            AdasSafetyEngine.AlertLevel.WARNING -> cautionAmber
+            else -> teslaBlue
         }
-        corridorPaint.color = Color.argb(70, r, g, b)
-        lanePaint.color = Color.argb(230, r, g, b)
+        corridorPaint.color = when (s.alertLevel) {
+            AdasSafetyEngine.AlertLevel.CRITICAL ->
+                Color.argb(26, 229, 72, 77)
+            AdasSafetyEngine.AlertLevel.WARNING ->
+                Color.argb(26, 245, 165, 36)
+            else -> corridorFillBlue
+        }
+        lanePaint.color = lineColor
+        laneGlowPaint.color = lineColor
 
         val left = lane.left
         val right = lane.right
@@ -224,21 +263,24 @@ class AdasHudOverlayView @JvmOverloads constructor(
             corridorPath.close()
             canvas.drawPath(corridorPath, corridorPaint)
         }
-        left?.let {
-            canvas.drawLine(
-                it.bottom.x * scaleX, it.bottom.y * scaleY,
-                it.top.x * scaleX, it.top.y * scaleY, lanePaint
-            )
-        }
-        right?.let {
-            canvas.drawLine(
-                it.bottom.x * scaleX, it.bottom.y * scaleY,
-                it.top.x * scaleX, it.top.y * scaleY, lanePaint
-            )
+        // Glow pass first, then the crisp thin line on top.
+        for (paint in arrayOf(laneGlowPaint, lanePaint)) {
+            left?.let {
+                canvas.drawLine(
+                    it.bottom.x * scaleX, it.bottom.y * scaleY,
+                    it.top.x * scaleX, it.top.y * scaleY, paint
+                )
+            }
+            right?.let {
+                canvas.drawLine(
+                    it.bottom.x * scaleX, it.bottom.y * scaleY,
+                    it.top.x * scaleX, it.top.y * scaleY, paint
+                )
+            }
         }
     }
 
-    /** Green striped polygon across the road for a detected crossing. */
+    /** Muted-green striped polygon across the road for a detected crossing. */
     private fun drawCrosswalk(
         canvas: Canvas,
         s: OverlayState,
@@ -279,7 +321,7 @@ class AdasHudOverlayView @JvmOverloads constructor(
                 d.rect.right * scaleX,
                 d.rect.bottom * scaleY
             )
-            canvas.drawRect(boxRect, boxPaint)
+            canvas.drawRoundRect(boxRect, 6f * density, 6f * density, boxPaint)
 
             val distText = if (d.distanceMeters.isFinite()) {
                 "%.1fm".format(d.distanceMeters)
@@ -291,27 +333,28 @@ class AdasHudOverlayView @JvmOverloads constructor(
             } else {
                 ""
             }
-            // Stop signs get an unmissable STOP tag; traffic lights and
-            // everything else keep the plain "Label 12.3m" tag.
+            // Stop signs keep the unmissable STOP tag; everything else
+            // keeps the plain "Label 12.3m" chip.
             val label = if (d.classId == 11) {
                 "STOP — ${d.label} $distText$ttcText"
             } else {
                 "${d.label} $distText$ttcText"
             }
-            val textWidth = textPaint.measureText(label)
-            val labelTop = max(0f, boxRect.top - 34f * density)
+            val textWidth = labelTextPaint.measureText(label)
+            val chipHeight = 24f * density
+            val chipTop = max(0f, boxRect.top - chipHeight - 4f * density)
             labelRect.set(
                 boxRect.left,
-                labelTop,
+                chipTop,
                 boxRect.left + textWidth + 14f * density,
-                labelTop + 30f * density
+                chipTop + chipHeight
             )
-            canvas.drawRect(labelRect, labelBgPaint)
+            canvas.drawRoundRect(labelRect, 8f * density, 8f * density, labelBgPaint)
             canvas.drawText(
                 label,
                 boxRect.left + 7f * density,
-                labelTop + 22f * density,
-                textPaint
+                chipTop + chipHeight * 0.68f,
+                labelTextPaint
             )
         }
     }
@@ -322,48 +365,63 @@ class AdasHudOverlayView @JvmOverloads constructor(
         canvas.drawLine(0f, y, width.toFloat(), y, horizonPaint)
     }
 
+    /**
+     * The visual anchor, top-left: large thin speed numerals with
+     * "KM/H" in small caps beneath. "--" until the first GPS fix.
+     */
+    private fun drawSpeed(canvas: Canvas, s: OverlayState) {
+        val text = if (s.speedKmh.isFinite()) {
+            "%.0f".format(s.speedKmh)
+        } else {
+            "--"
+        }
+        val x = 16f * density
+        val numberBaseline = 16f * density + 76f * density * 0.78f
+        canvas.drawText(text, x, numberBaseline, speedPaint)
+        canvas.drawText("KM/H", x, numberBaseline + 26f * density, speedUnitPaint)
+    }
+
+    /** Quiet telemetry under the speed readout — no background box. */
     private fun drawTelemetry(canvas: Canvas, s: OverlayState) {
         val throttle = if (s.throttleDivisor > 1) {
-            " THROTTLE 1/${s.throttleDivisor}"
+            " · THROTTLE 1/${s.throttleDivisor}"
         } else {
             ""
         }
         val lines = ArrayList<String>(3)
-        lines.add("FPS %.1f   INF %d ms".format(s.fps, s.inferenceMs))
-        lines.add("${s.backendLabel}   THERMAL ${s.thermalLabel}$throttle")
+        lines.add("FPS %.1f · INF %d ms".format(s.fps, s.inferenceMs))
+        lines.add("${s.backendLabel} · ${s.thermalLabel}$throttle")
         val crosswalk = s.crosswalk
         if (crosswalk != null && crosswalk.present &&
             crosswalk.distanceMeters.isFinite()
         ) {
             lines.add("CROSSWALK %.1fm".format(crosswalk.distanceMeters))
         }
-        var y = 34f * density
-        val maxWidth = lines.maxOf { textPaint.measureText(it) }
-        canvas.drawRect(
-            8f * density, 8f * density,
-            8f * density + maxWidth + 16f * density,
-            y + lines.size * 26f * density,
-            telemetryBgPaint
-        )
+        var y = 16f * density + 76f * density * 0.78f + 26f * density + 30f * density
         for (line in lines) {
-            canvas.drawText(line, 16f * density, y, textPaint)
-            y += 26f * density
+            canvas.drawText(line, 16f * density, y, telemetryPaint)
+            y += 21f * density
         }
     }
 
-    /** Top-right status pill: OK / INFO / CAUTION / CRITICAL. */
-    private fun drawStatusPill(canvas: Canvas, s: OverlayState) {
-        val (text, bgColor) = when (s.alertLevel) {
-            AdasSafetyEngine.AlertLevel.CRITICAL -> "CRITICAL" to criticalRed
-            AdasSafetyEngine.AlertLevel.WARNING -> "CAUTION" to cautionAmber
-            AdasSafetyEngine.AlertLevel.INFO -> "INFO" to infoBlue
-            else -> "OK" to okGreen
+    /**
+     * "ADAS" pill, top-right, like an autopilot state indicator:
+     * Tesla blue when active and healthy, grey when degraded (thermal
+     * throttling), amber on a warning, red on a critical alert.
+     */
+    private fun drawAdasPill(canvas: Canvas, s: OverlayState) {
+        val bgColor = when {
+            s.alertLevel == AdasSafetyEngine.AlertLevel.CRITICAL -> criticalRed
+            s.alertLevel == AdasSafetyEngine.AlertLevel.WARNING -> cautionAmber
+            s.throttleDivisor > 1 -> stateGray
+            else -> teslaBlue
         }
+        val text = "ADAS"
         val textWidth = pillTextPaint.measureText(text)
-        val pillWidth = textWidth + 28f * density
-        val pillHeight = 36f * density
-        val right = width - 10f * density
-        val top = 10f * density
+        val pillWidth = textWidth + 30f * density
+        val pillHeight = 34f * density
+        val right = width - 14f * density
+        val top = 14f * density
         pillRect.set(right - pillWidth, top, right, top + pillHeight)
         pillBgPaint.color = bgColor
         canvas.drawRoundRect(pillRect, pillHeight / 2f, pillHeight / 2f, pillBgPaint)
@@ -375,54 +433,43 @@ class AdasHudOverlayView @JvmOverloads constructor(
         )
     }
 
-    private fun drawAlertBanner(canvas: Canvas, s: OverlayState) {
-        // Highest-priority alert message; falls back to the generic
-        // collision/caution text when the alert list is empty.
-        val topAlert = s.alerts.firstOrNull()
-        val text = when (s.alertLevel) {
-            AdasSafetyEngine.AlertLevel.CRITICAL ->
-                topAlert?.message?.uppercase() ?: "!! COLLISION WARNING !!"
-            AdasSafetyEngine.AlertLevel.WARNING ->
-                topAlert?.message?.uppercase() ?: "CAUTION"
-            AdasSafetyEngine.AlertLevel.INFO ->
-                topAlert?.message?.uppercase() ?: "INFO"
-            else -> return
-        }
-        val bgColor = when (s.alertLevel) {
-            AdasSafetyEngine.AlertLevel.CRITICAL -> bannerBgCritical
-            AdasSafetyEngine.AlertLevel.WARNING -> bannerBgWarning
-            else -> bannerBgInfo
-        }
-        bannerBgPaint.color = bgColor
-        val bannerTop = height * 0.10f
-        val bannerHeight = 52f * density
-        canvas.drawRect(0f, bannerTop, width.toFloat(), bannerTop + bannerHeight, bannerBgPaint)
-        canvas.drawText(text, width / 2f, bannerTop + bannerHeight * 0.68f, bannerPaint)
-    }
-
     /**
-     * Bottom alert banner: the top alert's message in plain text, drawn
-     * just above the calibration panel (which is ~200dp tall, so the
-     * banner sits 240dp above the bottom edge).
+     * The single alert card: a clean dark card with a coloured left edge
+     * (blue info / amber caution / red critical) and one clear line of
+     * text. It floats just above the calibration panel (~200dp tall, so
+     * the card sits 240dp above the bottom edge) and never overlaps the
+     * sliders.
      */
-    private fun drawBottomBanner(canvas: Canvas, s: OverlayState) {
+    private fun drawAlertCard(canvas: Canvas, s: OverlayState) {
         val topAlert = s.alerts.firstOrNull() ?: return
         if (s.alertLevel == AdasSafetyEngine.AlertLevel.NONE) return
-        val bgColor = when (s.alertLevel) {
-            AdasSafetyEngine.AlertLevel.CRITICAL -> bannerBgCritical
-            AdasSafetyEngine.AlertLevel.WARNING -> bannerBgWarning
-            else -> bannerBgInfo
+        val edgeColor = when (s.alertLevel) {
+            AdasSafetyEngine.AlertLevel.CRITICAL -> criticalRed
+            AdasSafetyEngine.AlertLevel.WARNING -> cautionAmber
+            else -> teslaBlue
         }
-        bannerBgPaint.color = bgColor
-        val bannerHeight = 44f * density
-        val bannerBottom = height - 240f * density
-        val bannerTop = bannerBottom - bannerHeight
-        canvas.drawRect(0f, bannerTop, width.toFloat(), bannerBottom, bannerBgPaint)
+        val cardWidth = width * 0.72f
+        val cardHeight = 54f * density
+        val cardLeft = (width - cardWidth) / 2f
+        val cardBottom = height - 240f * density
+        val cardTop = cardBottom - cardHeight
+        cardRect.set(cardLeft, cardTop, cardLeft + cardWidth, cardBottom)
+        canvas.drawRoundRect(cardRect, 12f * density, 12f * density, bannerBgPaint)
+
+        // Coloured left edge, clipped to the card's rounded bounds.
+        val edgeWidth = 5f * density
+        val saveCount = canvas.save()
+        canvas.clipRect(cardRect)
+        edgeRect.set(cardLeft, cardTop, cardLeft + edgeWidth, cardBottom)
+        bannerEdgePaint.color = edgeColor
+        canvas.drawRect(edgeRect, bannerEdgePaint)
+        canvas.restoreToCount(saveCount)
+
         canvas.drawText(
             topAlert.message,
-            width / 2f,
-            bannerTop + bannerHeight * 0.68f,
-            bottomBannerTextPaint
+            cardLeft + 22f * density,
+            cardTop + cardHeight * 0.66f,
+            bannerTextPaint
         )
     }
 }
