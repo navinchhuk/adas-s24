@@ -143,7 +143,10 @@ class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
         /** Filled in by [AdasSafetyEngine]; NaN until then. */
         var distanceMeters: Float = Float.NaN,
         /** Filled in by [AdasSafetyEngine]; +Inf until then. */
-        var ttcSeconds: Float = Float.POSITIVE_INFINITY
+        var ttcSeconds: Float = Float.POSITIVE_INFINITY,
+        /** Traffic-light state, filled in by [TrafficLightStateDetector]
+         * for class 9; UNKNOWN for everything else and until classified. */
+        var lightState: TrafficLightState = TrafficLightState.UNKNOWN
     )
 
     private enum class InputLayout { NCHW, NHWC }

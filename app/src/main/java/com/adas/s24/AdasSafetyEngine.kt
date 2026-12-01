@@ -46,6 +46,18 @@ import kotlin.math.tan
  * is the highest level among them (CRITICAL > WARNING > INFO > NONE).
  * INFO alerts never beep.
  *
+ * ## v3.1.0 — traffic-light state and speed limits
+ * - RED_LIGHT_AHEAD: nearest RED traffic light within 30 m -> WARNING,
+ *   "Red light ahead". The state comes from [TrafficLightStateDetector]
+ *   (OpenCV HSV colour analysis of the detected light's box). Green and
+ *   yellow lights raise no alert; a light whose state is UNKNOWN keeps
+ *   the v2 presence-only INFO alert.
+ * - SPEED_LIMIT: an active speed limit (from the dedicated sign model,
+ *   held by MainActivity) -> INFO, "Speed limit 50".
+ * - OVER_SPEED_LIMIT: GPS speed more than 5 km/h over the active limit
+ *   -> WARNING, "Over speed limit". Only when a limit is active and a
+ *   GPS speed is available.
+ *
  * ## Audio
  * Low-latency [ToneGenerator] beeps on STREAM_MUSIC, throttled so a
  * continuous hazard does not become a continuous tone.
@@ -84,6 +96,9 @@ class AdasSafetyEngine(context: Context) {
         const val TRAFFIC_LIGHT_DISTANCE_M = 30.0f
         const val CROSSWALK_DISTANCE_M = 20.0f
 
+        /** v3.1.0: GPS speed this far (km/h) over the active limit warns. */
+        const val OVER_SPEED_MARGIN_KMH = 5.0f
+
         /** Centre 30% horizontal corridor that counts as "in path". */
         const val CORRIDOR_LEFT = 0.35f
         const val CORRIDOR_RIGHT = 0.65f
@@ -114,7 +129,8 @@ class AdasSafetyEngine(context: Context) {
 
     /** What triggered an alert. */
     enum class AlertKind {
-        FCW, LDW, STOP_SIGN_AHEAD, TRAFFIC_LIGHT_AHEAD, CROSSWALK_AHEAD
+        FCW, LDW, STOP_SIGN_AHEAD, TRAFFIC_LIGHT_AHEAD, CROSSWALK_AHEAD,
+        RED_LIGHT_AHEAD, SPEED_LIMIT, OVER_SPEED_LIMIT
     }
 
     /** One active alert, for the HUD banner / status pill. */
@@ -140,7 +156,9 @@ class AdasSafetyEngine(context: Context) {
         val thermalStatus: Int,
         val thermalLabel: String,
         /** Process 1 frame in N (1 = every frame). */
-        val throttleDivisor: Int
+        val throttleDivisor: Int,
+        /** Active speed limit in km/h (v3.1.0), null when none is known. */
+        val activeSpeedLimitKmh: Int?
     )
 
     private val powerManager =
@@ -216,13 +234,19 @@ class AdasSafetyEngine(context: Context) {
      * @param imageWidthPx width of the frame the boxes are measured in.
      * @param timestampMs  monotonic timestamp (SystemClock.elapsedRealtime()).
      * @param crosswalk    v2 crosswalk result (null = detector unavailable).
+     * @param speedLimitKmh active speed limit in km/h (v3.1.0, held by
+     *   MainActivity from the sign model); null when none is known.
+     * @param speedKmh     current GPS speed in km/h (v3.1.0); NaN when
+     *   there is no GPS fix — over-speed needs both values.
      */
     fun update(
         detections: List<ObjectDetector.Detection>,
         laneResult: LaneDetector.LaneResult,
         imageWidthPx: Int,
         timestampMs: Long,
-        crosswalk: CrosswalkDetector.CrosswalkResult? = null
+        crosswalk: CrosswalkDetector.CrosswalkResult? = null,
+        speedLimitKmh: Int? = null,
+        speedKmh: Float = Float.NaN
     ): SafetyState {
         val focalPx = (imageWidthPx / 2f) /
             tan(Math.toRadians(HFOV_DEGREES / 2.0)).toFloat()
@@ -346,21 +370,40 @@ class AdasSafetyEngine(context: Context) {
                 )
             )
         }
-        val nearestTrafficLight = detections
-            .filter { it.classId == 9 }
+        // v3.1.0: traffic-light state (classified by
+        // TrafficLightStateDetector from the light's box, before this
+        // call). A RED light within range warns; a light whose state is
+        // UNKNOWN keeps the v2 presence-only INFO alert; green and
+        // yellow lights raise no alert.
+        val lights = detections.filter { it.classId == 9 }
+        val nearestRedLight = lights
+            .filter { it.lightState == TrafficLightState.RED }
             .minByOrNull { it.distanceMeters }
             ?.distanceMeters ?: Float.NaN
-        if (nearestTrafficLight.isFinite() &&
-            nearestTrafficLight <= TRAFFIC_LIGHT_DISTANCE_M
+        if (nearestRedLight.isFinite() &&
+            nearestRedLight <= TRAFFIC_LIGHT_DISTANCE_M
         ) {
-            // Presence-only: the model cannot classify a traffic light's
-            // colour, so this never claims red or green.
             alerts.add(
                 ActiveAlert(
-                    AlertKind.TRAFFIC_LIGHT_AHEAD, AlertLevel.INFO,
-                    "Traffic light ahead", nearestTrafficLight
+                    AlertKind.RED_LIGHT_AHEAD, AlertLevel.WARNING,
+                    "Red light ahead", nearestRedLight
                 )
             )
+        } else {
+            val nearestUnknownLight = lights
+                .filter { it.lightState == TrafficLightState.UNKNOWN }
+                .minByOrNull { it.distanceMeters }
+                ?.distanceMeters ?: Float.NaN
+            if (nearestUnknownLight.isFinite() &&
+                nearestUnknownLight <= TRAFFIC_LIGHT_DISTANCE_M
+            ) {
+                alerts.add(
+                    ActiveAlert(
+                        AlertKind.TRAFFIC_LIGHT_AHEAD, AlertLevel.INFO,
+                        "Traffic light ahead", nearestUnknownLight
+                    )
+                )
+            }
         }
         if (crosswalk != null && crosswalk.present &&
             crosswalk.distanceMeters.isFinite() &&
@@ -373,6 +416,30 @@ class AdasSafetyEngine(context: Context) {
                     crosswalk.distanceMeters
                 )
             )
+        }
+
+        // v3.1.0: speed limit. INFO while under the limit, WARNING once
+        // GPS speed is more than the margin over it. Needs both an
+        // active limit and a GPS fix; with either missing there is
+        // simply no speed-limit alert.
+        if (speedLimitKmh != null) {
+            val overLimit = speedKmh.isFinite() &&
+                speedKmh > speedLimitKmh + OVER_SPEED_MARGIN_KMH
+            if (overLimit) {
+                alerts.add(
+                    ActiveAlert(
+                        AlertKind.OVER_SPEED_LIMIT, AlertLevel.WARNING,
+                        "Over speed limit", Float.NaN
+                    )
+                )
+            } else {
+                alerts.add(
+                    ActiveAlert(
+                        AlertKind.SPEED_LIMIT, AlertLevel.INFO,
+                        "Speed limit $speedLimitKmh", Float.NaN
+                    )
+                )
+            }
         }
 
         // Highest severity wins: CRITICAL > WARNING > INFO > NONE.
@@ -399,7 +466,8 @@ class AdasSafetyEngine(context: Context) {
             drift = drift,
             thermalStatus = thermalStatus,
             thermalLabel = thermalLabel,
-            throttleDivisor = throttleDivisor
+            throttleDivisor = throttleDivisor,
+            activeSpeedLimitKmh = speedLimitKmh
         )
     }
 

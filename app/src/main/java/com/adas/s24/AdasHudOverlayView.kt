@@ -38,6 +38,18 @@ import kotlin.math.max
  *    distance) is kept in full, but in smaller, quieter muted type
  *    under the speed readout, with no background box.
  *
+ * v3.1.0 — traffic-light state and speed-limit display.
+ *  - Traffic lights now show their state: the COCO detector still
+ *    finds the light, and TrafficLightStateDetector (OpenCV HSV
+ *    colour analysis of the light's box) reports RED / YELLOW /
+ *    GREEN / UNKNOWN. The chip shows "Red light" etc. with a coloured
+ *    dot; a RED light within 30 m raises a "Red light ahead" warning.
+ *  - Speed-limit signs are shown as a round Tesla-style chip next to
+ *    the speed readout (white circle, red ring, black number) and the
+ *    speed numerals turn red when GPS speed is 5+ km/h over the
+ *    active limit. The limit itself comes from the dedicated sign
+ *    model (see README); until it lands, the chip simply stays hidden.
+ *
  * Still rendered, all scaled from camera-frame pixels to view pixels:
  *  - one bounding box per detection with a "label 12.3m TTC 2.1s" chip
  *    (the primary in-path vehicle gets a red/amber box, others use
@@ -71,7 +83,9 @@ class AdasHudOverlayView @JvmOverloads constructor(
         val speedKmh: Float,
         /** True while the calibration panel is open — the alert card
          * floats higher so it never overlaps the sliders. */
-        val panelOpen: Boolean
+        val panelOpen: Boolean,
+        /** Active speed limit in km/h (v3.1.0); null when none is known. */
+        val speedLimitKmh: Int?
     )
 
     private val lock = Any()
@@ -170,6 +184,27 @@ class AdasHudOverlayView @JvmOverloads constructor(
     }
     private val bannerEdgePaint = Paint().apply { style = Paint.Style.FILL }
     private val pillBgPaint = Paint().apply { style = Paint.Style.FILL }
+    /** Round speed-limit sign chip (v3.1.0): white disc, red ring,
+     * black number — like a real limit sign and Tesla's limit icon. */
+    private val signWhitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val signRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(200, 30, 30)
+        style = Paint.Style.STROKE
+        strokeWidth = 4f * density
+    }
+    private val signNumberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.FILL
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    /** Coloured dot drawn in a traffic-light chip (v3.1.0). */
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
 
     private val corridorPath = Path()
     private val labelRect = RectF()
@@ -193,7 +228,8 @@ class AdasHudOverlayView @JvmOverloads constructor(
         frameHeight: Int,
         crosswalk: CrosswalkDetector.CrosswalkResult? = null,
         speedKmh: Float = Float.NaN,
-        panelOpen: Boolean = false
+        panelOpen: Boolean = false,
+        speedLimitKmh: Int? = null
     ) {
         synchronized(lock) {
             state = OverlayState(
@@ -211,7 +247,8 @@ class AdasHudOverlayView @JvmOverloads constructor(
                 frameWidth = frameWidth,
                 frameHeight = frameHeight,
                 speedKmh = speedKmh,
-                panelOpen = panelOpen
+                panelOpen = panelOpen,
+                speedLimitKmh = speedLimitKmh
             )
         }
         postInvalidate()
@@ -229,6 +266,7 @@ class AdasHudOverlayView @JvmOverloads constructor(
         drawDetections(canvas, s, scaleX, scaleY)
         drawHorizon(canvas, s)
         drawSpeed(canvas, s)
+        drawSpeedLimitChip(canvas, s)
         drawTelemetry(canvas, s)
         drawAdasPill(canvas, s)
         drawAlertCard(canvas, s)
@@ -338,14 +376,32 @@ class AdasHudOverlayView @JvmOverloads constructor(
             } else {
                 ""
             }
-            // Stop signs keep the unmissable STOP tag; everything else
-            // keeps the plain "Label 12.3m" chip.
-            val label = if (d.classId == 11) {
-                "STOP — ${d.label} $distText$ttcText"
-            } else {
-                "${d.label} $distText$ttcText"
+            // Stop signs keep the unmissable STOP tag; traffic lights
+            // show their classified state (v3.1.0) with a coloured dot;
+            // everything else keeps the plain "Label 12.3m" chip.
+            val label = when {
+                d.classId == 11 -> "STOP — ${d.label} $distText$ttcText"
+                d.classId == 9 && d.lightState != TrafficLightState.UNKNOWN -> {
+                    val stateText = when (d.lightState) {
+                        TrafficLightState.RED -> "Red light"
+                        TrafficLightState.YELLOW -> "Yellow light"
+                        TrafficLightState.GREEN -> "Green light"
+                        TrafficLightState.UNKNOWN -> "Traffic light"
+                    }
+                    "$stateText $distText$ttcText"
+                }
+                else -> "${d.label} $distText$ttcText"
             }
-            val textWidth = labelTextPaint.measureText(label)
+            // A coloured dot leads the chip for a light with a known
+            // state; the text shifts right to make room for it.
+            val dotColor = when (d.lightState) {
+                TrafficLightState.RED -> criticalRed
+                TrafficLightState.YELLOW -> cautionAmber
+                TrafficLightState.GREEN -> crosswalkGreen
+                TrafficLightState.UNKNOWN -> null
+            }
+            val dotOffset = if (dotColor != null) 16f * density else 0f
+            val textWidth = labelTextPaint.measureText(label) + dotOffset
             val chipHeight = 24f * density
             val chipTop = max(0f, boxRect.top - chipHeight - 4f * density)
             labelRect.set(
@@ -355,9 +411,18 @@ class AdasHudOverlayView @JvmOverloads constructor(
                 chipTop + chipHeight
             )
             canvas.drawRoundRect(labelRect, 8f * density, 8f * density, labelBgPaint)
+            if (dotColor != null) {
+                dotPaint.color = dotColor
+                canvas.drawCircle(
+                    boxRect.left + 13f * density,
+                    chipTop + chipHeight / 2f,
+                    5f * density,
+                    dotPaint
+                )
+            }
             canvas.drawText(
                 label,
-                boxRect.left + 7f * density,
+                boxRect.left + 7f * density + dotOffset,
                 chipTop + chipHeight * 0.68f,
                 labelTextPaint
             )
@@ -373,6 +438,8 @@ class AdasHudOverlayView @JvmOverloads constructor(
     /**
      * The visual anchor, top-left: large thin speed numerals with
      * "KM/H" in small caps beneath. "--" until the first GPS fix.
+     * The numerals turn red when GPS speed is 5+ km/h over the active
+     * speed limit (v3.1.0), matching the safety engine's margin.
      */
     private fun drawSpeed(canvas: Canvas, s: OverlayState) {
         val text = if (s.speedKmh.isFinite()) {
@@ -380,10 +447,43 @@ class AdasHudOverlayView @JvmOverloads constructor(
         } else {
             "--"
         }
+        val overLimit = s.speedLimitKmh != null && s.speedKmh.isFinite() &&
+            s.speedKmh > s.speedLimitKmh + AdasSafetyEngine.OVER_SPEED_MARGIN_KMH
+        speedPaint.color = if (overLimit) criticalRed else textPrimary
         val x = 16f * density
         val numberBaseline = 16f * density + 76f * density * 0.78f
         canvas.drawText(text, x, numberBaseline, speedPaint)
         canvas.drawText("KM/H", x, numberBaseline + 26f * density, speedUnitPaint)
+    }
+
+    /**
+     * Round speed-limit sign (v3.1.0) to the right of the speed readout:
+     * a white disc with a red ring and the limit in black, like a real
+     * limit sign and Tesla's limit icon. Hidden when no limit is active
+     * (the sign model has not seen one yet). The number shrinks for
+     * three-digit limits so "120" still fits inside the ring.
+     */
+    private fun drawSpeedLimitChip(canvas: Canvas, s: OverlayState) {
+        val limit = s.speedLimitKmh ?: return
+        val speedText = if (s.speedKmh.isFinite()) {
+            "%.0f".format(s.speedKmh)
+        } else {
+            "--"
+        }
+        val speedWidth = speedPaint.measureText(speedText)
+        val radius = 27f * density
+        val cx = 16f * density + speedWidth + 16f * density + radius
+        val cy = 16f * density + 76f * density * 0.39f
+        canvas.drawCircle(cx, cy, radius, signWhitePaint)
+        canvas.drawCircle(cx, cy, radius - 2f * density, signRingPaint)
+        signNumberPaint.textSize =
+            (if (limit >= 100) 19f else 24f) * density
+        canvas.drawText(
+            limit.toString(),
+            cx,
+            cy + signNumberPaint.textSize * 0.35f,
+            signNumberPaint
+        )
     }
 
     /** Quiet telemetry under the speed readout — no background box. */

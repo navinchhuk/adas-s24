@@ -56,6 +56,10 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "MainActivity"
         private const val CAMERA_WIDTH = 1280
         private const val CAMERA_HEIGHT = 720
+
+        /** How long a seen speed limit stays active after the sign
+         * leaves the frame (v3.1.0): 8 s. */
+        private const val SIGN_HOLD_MS = 8000L
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -64,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     private var detector: ObjectDetector? = null
     private lateinit var laneDetector: LaneDetector
     private lateinit var crosswalkDetector: CrosswalkDetector
+    private lateinit var lightStateDetector: TrafficLightStateDetector
     private lateinit var safetyEngine: AdasSafetyEngine
     private lateinit var speedTracker: SpeedTracker
 
@@ -79,6 +84,17 @@ class MainActivity : AppCompatActivity() {
 
     /** True while the calibration panel is open (gear button toggles it). */
     private var hudPanelOpen = false
+
+    /**
+     * Active speed limit in km/h (v3.1.0) and when a sign was last seen.
+     * Fed by the dedicated sign model once it lands; until then it stays
+     * null and the HUD chip and speed-limit alerts stay hidden. The
+     * newest limit is held for [SIGN_HOLD_MS] after the sign leaves the
+     * frame, so the chip does not flicker away the moment the sign
+     * passes out of view.
+     */
+    private var activeSpeedLimitKmh: Int? = null
+    private var lastSignSeenMs = 0L
 
     /**
      * Camera + location in one request. Location is optional: if it is
@@ -123,6 +139,7 @@ class MainActivity : AppCompatActivity() {
 
         laneDetector = LaneDetector()
         crosswalkDetector = CrosswalkDetector()
+        lightStateDetector = TrafficLightStateDetector()
         safetyEngine = AdasSafetyEngine(this)
         speedTracker = SpeedTracker(this)
         cameraExecutor = Executors.newSingleThreadExecutor()
@@ -130,7 +147,8 @@ class MainActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "OpenCV ready=${laneDetector.isReady()}, " +
-                "crosswalk ready=${crosswalkDetector.isReady()}"
+                "crosswalk ready=${crosswalkDetector.isReady()}, " +
+                "light-state ready=${lightStateDetector.isReady()}"
         )
         if (!laneDetector.isReady()) {
             Toast.makeText(
@@ -316,11 +334,24 @@ class MainActivity : AppCompatActivity() {
             try {
                 rotated = rotateBitmapIfNeeded(bitmap, rotation)
                 val (detections, inferenceMs) = det.detect(rotated)
+                // Cheap OpenCV colour pass on the traffic-light boxes
+                // found above (v3.1.0): fills each light's lightState.
+                lightStateDetector.classify(rotated, detections)
                 val laneResult = laneDetector.detect(rotated)
                 val crosswalkResult = crosswalkDetector.detect(rotated)
                 val now = SystemClock.elapsedRealtime()
+                // Expire a stale speed limit: the newest sign is held
+                // for a few seconds after it leaves the frame, then
+                // the limit (and its HUD chip) clears.
+                if (activeSpeedLimitKmh != null &&
+                    now - lastSignSeenMs > SIGN_HOLD_MS
+                ) {
+                    activeSpeedLimitKmh = null
+                }
                 val safetyState = safetyEngine.update(
-                    detections, laneResult, rotated.width, now, crosswalkResult
+                    detections, laneResult, rotated.width, now, crosswalkResult,
+                    speedLimitKmh = activeSpeedLimitKmh,
+                    speedKmh = speedTracker.speedKmh
                 )
 
                 // FPS as an exponential moving average over processed frames.
@@ -343,7 +374,8 @@ class MainActivity : AppCompatActivity() {
                         frameHeight = rotated.height,
                         crosswalk = crosswalkResult,
                         speedKmh = speedTracker.speedKmh,
-                        panelOpen = hudPanelOpen
+                        panelOpen = hudPanelOpen,
+                        speedLimitKmh = activeSpeedLimitKmh
                     )
                 }
             } catch (e: Exception) {
@@ -406,6 +438,10 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             crosswalkDetector.release()
+        } catch (_: Exception) {
+        }
+        try {
+            lightStateDetector.release()
         } catch (_: Exception) {
         }
         try {
