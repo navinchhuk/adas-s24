@@ -11,6 +11,39 @@ thermal throttling and a live HUD overlay.
 > steering, and its distance estimates are pinhole-camera approximations.
 > Never rely on it in place of attentive driving.
 
+## v3.0.0 — What's new
+
+* **Tesla-inspired dark UI.** Near-black translucent surfaces, white /
+  light-grey text, Tesla blue `#3E6AE1` as the main accent. Lane lines
+  are thin and elegant with a subtle glow over a faint corridor band;
+  boxes are thin (2dp) rounded-corner outlines with small clean label
+  chips; per-class colours are muted to sit quietly on the dark theme.
+  The status pill is now an "ADAS" autopilot-style indicator — Tesla
+  blue when active and healthy, grey when degraded (thermal throttling),
+  amber on a warning, red on a critical alert. Alerts appear as a
+  single clean dark card with a coloured left edge, floating above the
+  calibration panel. All v2 telemetry (FPS, inference ms, backend,
+  thermal badge, distance/TTC tags, horizon line) is still shown, in
+  smaller, quieter type.
+* **GPS speed readout.** New `SpeedTracker` reads speed from the
+  phone's GPS (`LocationManager`, GPS provider only, no new
+  dependencies), EMA-smoothed so the number does not jitter, and shows
+  it as large thin numerals with "KM/H" beneath, top-left. The app
+  asks for `ACCESS_FINE_LOCATION` next to the camera permission; if
+  it is denied the app still runs fully and the readout shows "--".
+* Same model file — no re-export needed for v3.
+
+### GPS speed notes
+
+* The speed comes from GPS, so it needs location permission and a
+  view of the sky for a fix: indoors, in a tunnel or under a metal
+  roof the readout stays "--" until the fix returns.
+* GPS speed is the phone's movement speed (Doppler fix), accurate to
+  roughly ±1 km/h at driving speeds; it is not connected to the car
+  and is shown for reference only.
+* GPS updates run at 1 Hz and stop when the app is backgrounded, so
+  the battery cost is negligible next to the camera + inference load.
+
 ## v2.0.0 — What's new
 
 * **Road-sign + traffic-light detection.** The YOLO11n model already
@@ -67,7 +100,8 @@ adas-s24/
         │   ├── LaneDetector.kt         # OpenCV Canny + HoughLinesP, EMA lanes, drift
         │   ├── CrosswalkDetector.kt    # v2: OpenCV zebra-stripe crossing detection
         │   ├── AdasSafetyEngine.kt     # FCW/TTC, LDW, stop-sign / light / crosswalk alerts
-        │   ├── AdasHudOverlayView.kt   # hardware-accelerated HUD (corridor, boxes, telemetry)
+        │   ├── AdasHudOverlayView.kt   # v3: Tesla-style dark HUD, GPS speed readout
+        │   ├── SpeedTracker.kt         # v3: GPS speed (LocationManager, GPS only)
         │   └── MainActivity.kt         # CameraX 1280x720, frame gate, sliders
         └── res/
             ├── layout/activity_main.xml
@@ -268,10 +302,13 @@ Post-processing (Kotlin, mirrors the export exactly):
   sustained 400 ms. `ToneGenerator` beeps (throttled). Thermal listener
   raises the frame-skip divisor: MODERATE → every 2nd frame,
   SEVERE+ → every 3rd frame.
-- **AdasHudOverlayView** — hardware-accelerated custom view: translucent
-  green/amber/red lane-corridor polygon, vehicle boxes with live distance
-  (m) and TTC (s), FPS / inference-ms / backend / thermal badge, alert
-  banner, dashed horizon line.
+- **AdasHudOverlayView** — hardware-accelerated custom view, Tesla-style
+  dark theme (v3): large thin GPS speed numerals, thin glowing lane lines
+  over a faint corridor band, thin rounded detection boxes with small
+  label chips, "ADAS" status pill, single dark alert card with a
+  coloured left edge, quiet telemetry (FPS / inference-ms / backend /
+  thermal badge), dashed horizon line. Boxes carry live distance (m)
+  and TTC (s).
 
 ## Assumptions & known limitations
 
