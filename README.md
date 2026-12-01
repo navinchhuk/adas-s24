@@ -11,44 +11,6 @@ thermal throttling and a live HUD overlay.
 > steering, and its distance estimates are pinhole-camera approximations.
 > Never rely on it in place of attentive driving.
 
-## v4.0.0 — What's new
-
-* **Tesla-style clean vehicle display.** Road-testing v3.3.0 showed
-  the old display was too messy on a busy road: every car got a box
-  plus a "Car 12.3m TTC 2.1s" chip. Now each vehicle is one clean
-  car glyph — a rounded body with a darker cabin/roof, drawn with
-  plain Canvas primitives, in a single quiet steel blue-grey for
-  all ordinary vehicles, with no text on the cars. Cars fill most
-  of their detection box; buses and trucks read longer through a
-  long roof band; motorcycles and bicycles are drawn narrower.
-  The simple shape stays readable on distant cars only a few
-  dozen pixels wide. Persons are a small quiet dot. Only the
-  primary in-path vehicle is highlighted — amber on WARNING, red
-  with a thin outline on CRITICAL — and it alone gets a small
-  "12 m · 2.1 s" distance/TTC chip. Stop signs keep their red box
-  + "STOP" chip and traffic lights keep their box + state chip and
-  the prominent panel (v3.2.0); those are the only chips left on
-  the road. The speed-limit chip, speed readout, ADAS pill, lane
-  rendering and crosswalk rendering are unchanged.
-* **Calmer warnings.** The engine can flip between competing
-  alerts every frame on a busy road, and the banner and pill used
-  to show that flicker. Alert presentation is now smoothed in
-  `AdasHudOverlayView` (the pill, banner, corridor colour and
-  primary-glyph highlight all read the smoothed values): a new
-  top alert only takes over after it has persisted for ~400 ms,
-  and once shown an alert is held for at least 1.5 s before it can
-  be replaced. Alerts are compared by kind, level and message —
-  the pinhole distance jitter does not count as a change, or no
-  alert would ever survive the persistence check. This is
-  presentation only: the safety decisions (FCW/TTC, LDW, signs,
-  lights, crosswalk) and the audible beeps are untouched, so a
-  genuine critical alert is never delayed by more than the 400 ms
-  persistence check.
-* **Detection and safety behaviour unchanged.** Same models,
-  same thresholds (including the 0.18 traffic-light threshold
-  from v3.2.0), same alerts — only what the screen shows, and how
-  steadily it shows it, changed.
-
 ## v3.3.0 — What's new
 
 * **Speed-limit signs — shipped.** The two-stage UK model
