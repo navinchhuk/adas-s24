@@ -7,10 +7,12 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.View
 import androidx.core.content.ContextCompat
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Hardware-accelerated HUD overlay drawn on top of the CameraX preview.
@@ -59,10 +61,26 @@ import kotlin.math.max
  * nearest detected light, hidden when no light is detected. The
  * small box chip alone was too easy to miss at driving distance.
  *
+ * v4.0.0 — Tesla-style clean vehicle display, calmer warnings.
+ * On a busy road every car used to get a box plus a "Car 12.3m
+ * TTC 2.1s" chip, and the banner flickered as alerts competed.
+ * Now each vehicle is one clean car glyph (rounded body + darker
+ * cabin/roof, one quiet steel blue-grey for all ordinary vehicles,
+ * no text on the cars) and only the primary in-path vehicle is
+ * highlighted — amber on WARNING, red with a thin outline on
+ * CRITICAL — and it alone gets a small "12 m · 2.1 s" chip.
+ * Persons are a small quiet dot. Stop signs keep their red box +
+ * "STOP" chip and traffic lights keep their box + state chip and
+ * the panel. Alerts are presentation-smoothed: a new top alert
+ * only takes over after persisting ~400 ms, and once shown it is
+ * held for at least 1.5 s, so the banner and pill stop flickering.
+ * Detection and safety logic are unchanged — this is display only.
+ *
  * Still rendered, all scaled from camera-frame pixels to view pixels:
- *  - one bounding box per detection with a "label 12.3m TTC 2.1s" chip
- *    (the primary in-path vehicle gets a red/amber box, others use
- *    their per-class colour);
+ *  - one clean vehicle glyph per vehicle (the primary in-path
+ *    vehicle highlighted, with the only distance/TTC chip), a
+ *    small dot per person, a red box + "STOP" chip per stop sign
+ *    and a box + state chip per traffic light;
  *  - pedestrian-crossing stripes as a muted-green striped polygon;
  *  - a dashed horizon line at the calibrated vanishing-point height.
  *
@@ -94,7 +112,12 @@ class AdasHudOverlayView @JvmOverloads constructor(
          * floats higher so it never overlaps the sliders. */
         val panelOpen: Boolean,
         /** Active speed limit in km/h (v3.1.0); null when none is known. */
-        val speedLimitKmh: Int?
+        val speedLimitKmh: Int?,
+        /** v4.0.0 — alert presentation after smoothing (see [update]):
+         * the single alert currently shown on the banner, and the
+         * level the pill, corridor and primary glyph use. */
+        val displayAlert: AdasSafetyEngine.ActiveAlert?,
+        val displayLevel: AdasSafetyEngine.AlertLevel
     )
 
     private val lock = Any()
@@ -153,6 +176,28 @@ class AdasHudOverlayView @JvmOverloads constructor(
     private val boxPaint = Paint().apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
+    }
+    /** v4.0.0 — Tesla-style vehicle glyphs (see drawVehicleGlyph).
+     * One quiet steel blue-grey for every ordinary vehicle; amber /
+     * red only for the highlighted primary vehicle. */
+    private val glyphBodyColor = Color.rgb(139, 154, 178)
+    private val glyphCabinColor = Color.rgb(96, 110, 132)
+    private val glyphOutlineColor = Color.rgb(88, 102, 126)
+    private val glyphBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val glyphCabinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val glyphOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.25f * density
+    }
+    /** v4.0.0 — persons are a small quiet dot in the muted person
+     * colour from ObjectDetector (same value as CLASS_COLORS[0]). */
+    private val personDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(217, 154, 91)
+        style = Paint.Style.FILL
     }
     private val lanePaint = Paint().apply {
         style = Paint.Style.STROKE
@@ -244,9 +289,53 @@ class AdasHudOverlayView @JvmOverloads constructor(
     private val corridorPath = Path()
     private val labelRect = RectF()
     private val boxRect = RectF()
+    private val glyphRect = RectF()
+    private val cabinRect = RectF()
     private val pillRect = RectF()
     private val cardRect = RectF()
     private val edgeRect = RectF()
+
+    /**
+     * v4.0.0 — alert presentation smoothing. The engine can flip
+     * between competing alerts every frame on a busy road; the
+     * banner and pill used to show that flicker. A new top alert
+     * only takes over after it has persisted for [ALERT_PERSIST_MS],
+     * and once shown an alert is held for at least [ALERT_MIN_HOLD_MS]
+     * before it can be replaced. This is presentation only: the
+     * engine's safety decisions and beeps are untouched, so a
+     * genuine critical alert is never delayed by more than the
+     * 400 ms persistence check. Timing uses
+     * [SystemClock.elapsedRealtime]. [update] runs on the main
+     * thread and these fields are only touched there, so they need
+     * no extra locking; [onDraw] reads the smoothed values through
+     * the copied [OverlayState].
+     */
+    private companion object {
+        private const val ALERT_PERSIST_MS = 400L
+        private const val ALERT_MIN_HOLD_MS = 1500L
+    }
+
+    private var displayedAlert: AdasSafetyEngine.ActiveAlert? = null
+    private var displayedLevel: AdasSafetyEngine.AlertLevel =
+        AdasSafetyEngine.AlertLevel.NONE
+    private var pendingAlert: AdasSafetyEngine.ActiveAlert? = null
+    private var pendingLevel: AdasSafetyEngine.AlertLevel =
+        AdasSafetyEngine.AlertLevel.NONE
+    private var pendingSinceMs: Long = 0L
+    private var displayedSinceMs: Long = 0L
+    private var smoothingInitialised: Boolean = false
+
+    /** Alerts are "the same" for smoothing when kind, level and
+     * message match. The pinhole distance estimate jitters every
+     * frame and must not count as a change, or no alert would ever
+     * survive the persistence check. */
+    private fun sameAlert(
+        a: AdasSafetyEngine.ActiveAlert?,
+        b: AdasSafetyEngine.ActiveAlert?
+    ): Boolean {
+        if (a == null || b == null) return a == null && b == null
+        return a.kind == b.kind && a.level == b.level && a.message == b.message
+    }
 
     init {
         // Hardware layer: the overlay is redrawn every frame.
@@ -266,6 +355,45 @@ class AdasHudOverlayView @JvmOverloads constructor(
         panelOpen: Boolean = false,
         speedLimitKmh: Int? = null
     ) {
+        // v4.0.0 — smooth the alert presentation before copying the
+        // state. The raw top alert is safetyState.alerts.firstOrNull()
+        // with safetyState.alertLevel; the banner, pill, corridor and
+        // primary glyph all read the smoothed pair instead.
+        val now = SystemClock.elapsedRealtime()
+        val rawAlert = safetyState.alerts.firstOrNull()
+        val rawLevel = safetyState.alertLevel
+        if (!smoothingInitialised) {
+            // First frame: show what is there immediately so the HUD
+            // is never blank on start-up; every later change goes
+            // through the persistence + hold rules below.
+            displayedAlert = rawAlert
+            displayedLevel = rawLevel
+            displayedSinceMs = now
+            smoothingInitialised = true
+        } else if (!sameAlert(rawAlert, displayedAlert) ||
+            rawLevel != displayedLevel
+        ) {
+            if (!sameAlert(rawAlert, pendingAlert) ||
+                rawLevel != pendingLevel
+            ) {
+                // A different candidate arrived: restart its
+                // persistence clock. A flickering candidate therefore
+                // never promotes; the held alert keeps showing.
+                pendingAlert = rawAlert
+                pendingLevel = rawLevel
+                pendingSinceMs = now
+            }
+            val persisted = now - pendingSinceMs >= ALERT_PERSIST_MS
+            val held = now - displayedSinceMs >= ALERT_MIN_HOLD_MS
+            if (persisted && held) {
+                displayedAlert = rawAlert
+                displayedLevel = rawLevel
+                displayedSinceMs = now
+                pendingAlert = null
+            }
+        } else {
+            pendingAlert = null
+        }
         synchronized(lock) {
             state = OverlayState(
                 detections = safetyState.detections.toList(),
@@ -283,7 +411,9 @@ class AdasHudOverlayView @JvmOverloads constructor(
                 frameHeight = frameHeight,
                 speedKmh = speedKmh,
                 panelOpen = panelOpen,
-                speedLimitKmh = speedLimitKmh
+                speedLimitKmh = speedLimitKmh,
+                displayAlert = displayedAlert,
+                displayLevel = displayedLevel
             )
         }
         postInvalidate()
@@ -316,12 +446,14 @@ class AdasHudOverlayView @JvmOverloads constructor(
         scaleY: Float
     ) {
         val lane = s.lane ?: return
-        val lineColor = when (s.alertLevel) {
+        // v4.0.0: the corridor follows the SMOOTHED level, like the
+        // pill and banner, so it stops flashing with every frame.
+        val lineColor = when (s.displayLevel) {
             AdasSafetyEngine.AlertLevel.CRITICAL -> criticalRed
             AdasSafetyEngine.AlertLevel.WARNING -> cautionAmber
             else -> teslaBlue
         }
-        corridorPaint.color = when (s.alertLevel) {
+        corridorPaint.color = when (s.displayLevel) {
             AdasSafetyEngine.AlertLevel.CRITICAL ->
                 Color.argb(26, 229, 72, 77)
             AdasSafetyEngine.AlertLevel.WARNING ->
@@ -380,6 +512,18 @@ class AdasHudOverlayView @JvmOverloads constructor(
         }
     }
 
+    /**
+     * v4.0.0 — Tesla-style vehicle display. Every vehicle is one
+     * clean glyph, no text on the cars: a rounded car silhouette
+     * (body + darker cabin/roof) in a single quiet steel blue-grey
+     * for all ordinary vehicles, sized to the detection box. Only
+     * the primary in-path vehicle is highlighted — amber on WARNING,
+     * red with a thin outline on CRITICAL — and it alone gets a
+     * small distance/TTC chip. Persons are a small quiet dot. Stop
+     * signs keep their red box + "STOP" chip and traffic lights
+     * keep their box + state chip (see below); those are the only
+     * chips left on the road.
+     */
     private fun drawDetections(
         canvas: Canvas,
         s: OverlayState,
@@ -388,81 +532,181 @@ class AdasHudOverlayView @JvmOverloads constructor(
     ) {
         for (d in s.detections) {
             val isPrimary = d === s.primary
-            boxPaint.color = when {
-                isPrimary && s.alertLevel == AdasSafetyEngine.AlertLevel.CRITICAL ->
-                    criticalRed
-                isPrimary -> cautionAmber
-                else -> ObjectDetector.colorFor(d.classId)
-            }
             boxRect.set(
                 d.rect.left * scaleX,
                 d.rect.top * scaleY,
                 d.rect.right * scaleX,
                 d.rect.bottom * scaleY
             )
-            canvas.drawRoundRect(boxRect, 6f * density, 6f * density, boxPaint)
+            when (d.classId) {
+                11 -> drawStopSign(canvas, d)
+                9 -> drawTrafficLightBox(canvas, d)
+                0 -> drawPersonMarker(canvas)
+                1, 2, 3, 5, 7 -> drawVehicleGlyph(canvas, s, d, isPrimary)
+                else -> Unit // ROAD_CLASSES only; nothing else reaches here.
+            }
+        }
+    }
 
-            val distText = if (d.distanceMeters.isFinite()) {
-                "%.1fm".format(d.distanceMeters)
-            } else {
-                "—"
-            }
-            val ttcText = if (d.ttcSeconds.isFinite()) {
-                " TTC %.1fs".format(d.ttcSeconds)
-            } else {
-                ""
-            }
-            // Stop signs keep the unmissable STOP tag; traffic lights
-            // show their classified state (v3.1.0) with a coloured dot;
-            // everything else keeps the plain "Label 12.3m" chip.
-            val label = when {
-                d.classId == 11 -> "STOP — ${d.label} $distText$ttcText"
-                d.classId == 9 && d.lightState != TrafficLightState.UNKNOWN -> {
-                    val stateText = when (d.lightState) {
-                        TrafficLightState.RED -> "Red light"
-                        TrafficLightState.YELLOW -> "Yellow light"
-                        TrafficLightState.GREEN -> "Green light"
-                        TrafficLightState.UNKNOWN -> "Traffic light"
-                    }
-                    "$stateText $distText$ttcText"
-                }
-                else -> "${d.label} $distText$ttcText"
-            }
-            // A coloured dot leads the chip for a light with a known
-            // state; the text shifts right to make room for it.
-            val dotColor = when (d.lightState) {
-                TrafficLightState.RED -> criticalRed
-                TrafficLightState.YELLOW -> cautionAmber
-                TrafficLightState.GREEN -> crosswalkGreen
-                TrafficLightState.UNKNOWN -> null
-            }
-            val dotOffset = if (dotColor != null) 16f * density else 0f
-            val textWidth = labelTextPaint.measureText(label) + dotOffset
-            val chipHeight = 24f * density
-            val chipTop = max(0f, boxRect.top - chipHeight - 4f * density)
-            labelRect.set(
-                boxRect.left,
-                chipTop,
-                boxRect.left + textWidth + 14f * density,
-                chipTop + chipHeight
-            )
-            canvas.drawRoundRect(labelRect, 8f * density, 8f * density, labelBgPaint)
-            if (dotColor != null) {
-                dotPaint.color = dotColor
-                canvas.drawCircle(
-                    boxRect.left + 13f * density,
-                    chipTop + chipHeight / 2f,
-                    5f * density,
-                    dotPaint
-                )
-            }
-            canvas.drawText(
-                label,
-                boxRect.left + 7f * density + dotOffset,
-                chipTop + chipHeight * 0.68f,
-                labelTextPaint
+    /** Pinhole distance text, or "—" when it is not finite. */
+    private fun distanceText(d: ObjectDetector.Detection): String =
+        if (d.distanceMeters.isFinite()) "%.1fm".format(d.distanceMeters) else "—"
+
+    /** TTC text, or "" when it is not finite. */
+    private fun ttcText(d: ObjectDetector.Detection): String =
+        if (d.ttcSeconds.isFinite()) " TTC %.1fs".format(d.ttcSeconds) else ""
+
+    /**
+     * Small dark chip with white text, anchored above [boxRect],
+     * with an optional coloured dot leading the text (traffic
+     * lights). Shared by the stop-sign chip, the traffic-light chip
+     * and the primary vehicle's distance/TTC chip — the only three
+     * chips left in v4.0.0.
+     */
+    private fun drawChip(canvas: Canvas, label: String, dotColor: Int?) {
+        val dotOffset = if (dotColor != null) 16f * density else 0f
+        val textWidth = labelTextPaint.measureText(label) + dotOffset
+        val chipHeight = 24f * density
+        val chipTop = max(0f, boxRect.top - chipHeight - 4f * density)
+        labelRect.set(
+            boxRect.left,
+            chipTop,
+            boxRect.left + textWidth + 14f * density,
+            chipTop + chipHeight
+        )
+        canvas.drawRoundRect(labelRect, 8f * density, 8f * density, labelBgPaint)
+        if (dotColor != null) {
+            dotPaint.color = dotColor
+            canvas.drawCircle(
+                boxRect.left + 13f * density,
+                chipTop + chipHeight / 2f,
+                5f * density,
+                dotPaint
             )
         }
+        canvas.drawText(
+            label,
+            boxRect.left + 7f * density + dotOffset,
+            chipTop + chipHeight * 0.68f,
+            labelTextPaint
+        )
+    }
+
+    /** Stop signs keep their unmissable red box + "STOP" chip. */
+    private fun drawStopSign(canvas: Canvas, d: ObjectDetector.Detection) {
+        boxPaint.color = ObjectDetector.colorFor(d.classId)
+        canvas.drawRoundRect(boxRect, 6f * density, 6f * density, boxPaint)
+        drawChip(canvas, "STOP — ${d.label} ${distanceText(d)}${ttcText(d)}", null)
+    }
+
+    /** Traffic lights keep their box + state chip (v3.1.0); the
+     * prominent panel (v3.2.0) is drawn separately. */
+    private fun drawTrafficLightBox(canvas: Canvas, d: ObjectDetector.Detection) {
+        boxPaint.color = ObjectDetector.colorFor(d.classId)
+        canvas.drawRoundRect(boxRect, 6f * density, 6f * density, boxPaint)
+        val stateText = when (d.lightState) {
+            TrafficLightState.RED -> "Red light"
+            TrafficLightState.YELLOW -> "Yellow light"
+            TrafficLightState.GREEN -> "Green light"
+            TrafficLightState.UNKNOWN -> "Traffic light"
+        }
+        val dotColor = when (d.lightState) {
+            TrafficLightState.RED -> criticalRed
+            TrafficLightState.YELLOW -> cautionAmber
+            TrafficLightState.GREEN -> crosswalkGreen
+            TrafficLightState.UNKNOWN -> null
+        }
+        drawChip(
+            canvas,
+            "$stateText ${distanceText(d)}${ttcText(d)}",
+            dotColor
+        )
+    }
+
+    /** Persons are a small quiet dot at the centre of the box —
+     * enough to see them, nothing to read. */
+    private fun drawPersonMarker(canvas: Canvas) {
+        val r = (min(boxRect.width(), boxRect.height()) * 0.14f)
+            .coerceIn(4f * density, 9f * density)
+        canvas.drawCircle(boxRect.centerX(), boxRect.centerY(), r, personDotPaint)
+    }
+
+    /**
+     * One clean car glyph per vehicle: a rounded body with a darker
+     * cabin/roof, centred on the detection box. Cars fill most of
+     * the box; buses and trucks read longer through a long roof
+     * band; motorcycles and bicycles are drawn narrower. The shape
+     * is deliberately simple — body + cabin + thin outline — so it
+     * stays readable on distant cars only a few dozen pixels wide.
+     * Only the primary vehicle is coloured: amber on WARNING, red
+     * with a thin red outline on CRITICAL, and it alone gets a
+     * small "12 m · 2.1 s" chip above the glyph.
+     */
+    private fun drawVehicleGlyph(
+        canvas: Canvas,
+        s: OverlayState,
+        d: ObjectDetector.Detection,
+        isPrimary: Boolean
+    ) {
+        val boxW = boxRect.width()
+        val boxH = boxRect.height()
+        val cx = boxRect.centerX()
+        val cy = boxRect.centerY()
+        // Body width, cabin width, cabin height, cabin top offset —
+        // all as fractions of the detection box.
+        val (bodyWFrac, cabinWFrac, cabinHFrac, cabinTopFrac) =
+            when (d.classId) {
+                5, 7 -> floatArrayOf(0.96f, 0.80f, 0.62f, 0.08f)
+                1, 3 -> floatArrayOf(0.52f, 0.66f, 0.40f, 0.10f)
+                else -> floatArrayOf(0.94f, 0.62f, 0.42f, 0.10f)
+            }
+        val bodyW = boxW * bodyWFrac
+        val bodyH = boxH * 0.96f
+        val bodyR = min(bodyW, bodyH) * 0.20f
+        glyphRect.set(
+            cx - bodyW / 2f, cy - bodyH / 2f,
+            cx + bodyW / 2f, cy + bodyH / 2f
+        )
+        val cabinW = bodyW * cabinWFrac
+        val cabinH = bodyH * cabinHFrac
+        val cabinR = min(cabinW, cabinH) * 0.28f
+        cabinRect.set(
+            cx - cabinW / 2f,
+            glyphRect.top + bodyH * cabinTopFrac,
+            cx + cabinW / 2f,
+            glyphRect.top + bodyH * cabinTopFrac + cabinH
+        )
+        val (bodyColor, cabinColor) = when {
+            isPrimary && s.displayLevel == AdasSafetyEngine.AlertLevel.CRITICAL ->
+                criticalRed to Color.rgb(170, 40, 45)
+            isPrimary && s.displayLevel == AdasSafetyEngine.AlertLevel.WARNING ->
+                cautionAmber to Color.rgb(198, 128, 25)
+            else -> glyphBodyColor to glyphCabinColor
+        }
+        glyphBodyPaint.color = bodyColor
+        canvas.drawRoundRect(glyphRect, bodyR, bodyR, glyphBodyPaint)
+        glyphCabinPaint.color = cabinColor
+        canvas.drawRoundRect(cabinRect, cabinR, cabinR, glyphCabinPaint)
+        if (isPrimary &&
+            s.displayLevel == AdasSafetyEngine.AlertLevel.CRITICAL
+        ) {
+            glyphOutlinePaint.color = criticalRed
+            glyphOutlinePaint.strokeWidth = 2.5f * density
+        } else {
+            glyphOutlinePaint.color = glyphOutlineColor
+            glyphOutlinePaint.strokeWidth = 1.25f * density
+        }
+        canvas.drawRoundRect(glyphRect, bodyR, bodyR, glyphOutlinePaint)
+        if (isPrimary) drawPrimaryChip(canvas, d)
+    }
+
+    /** The primary vehicle alone gets a distance/TTC chip. */
+    private fun drawPrimaryChip(canvas: Canvas, d: ObjectDetector.Detection) {
+        val parts = ArrayList<String>(2)
+        if (d.distanceMeters.isFinite()) parts.add("%.0f m".format(d.distanceMeters))
+        if (d.ttcSeconds.isFinite()) parts.add("%.1f s".format(d.ttcSeconds))
+        if (parts.isEmpty()) return
+        drawChip(canvas, parts.joinToString(" · "), null)
     }
 
     private fun drawHorizon(canvas: Canvas, s: OverlayState) {
@@ -619,11 +863,13 @@ class AdasHudOverlayView @JvmOverloads constructor(
      * "ADAS" pill, top-right, like an autopilot state indicator:
      * Tesla blue when active and healthy, grey when degraded (thermal
      * throttling), amber on a warning, red on a critical alert.
+     * v4.0.0: it follows the SMOOTHED level, so it stops flashing
+     * when the engine flips between competing alerts.
      */
     private fun drawAdasPill(canvas: Canvas, s: OverlayState) {
         val bgColor = when {
-            s.alertLevel == AdasSafetyEngine.AlertLevel.CRITICAL -> criticalRed
-            s.alertLevel == AdasSafetyEngine.AlertLevel.WARNING -> cautionAmber
+            s.displayLevel == AdasSafetyEngine.AlertLevel.CRITICAL -> criticalRed
+            s.displayLevel == AdasSafetyEngine.AlertLevel.WARNING -> cautionAmber
             s.throttleDivisor > 1 -> stateGray
             else -> teslaBlue
         }
@@ -650,11 +896,16 @@ class AdasHudOverlayView @JvmOverloads constructor(
      * text. It floats just above the bottom edge — 240dp up when the
      * calibration panel is hidden, 300dp up while the panel is open —
      * and never overlaps the sliders.
+     *
+     * v4.0.0: the card shows the SMOOTHED alert (see [update]) — a
+     * new alert only takes over after persisting ~400 ms, and once
+     * shown it is held for at least 1.5 s — so the banner no longer
+     * flickers between competing alerts on a busy road.
      */
     private fun drawAlertCard(canvas: Canvas, s: OverlayState) {
-        val topAlert = s.alerts.firstOrNull() ?: return
-        if (s.alertLevel == AdasSafetyEngine.AlertLevel.NONE) return
-        val edgeColor = when (s.alertLevel) {
+        val topAlert = s.displayAlert ?: return
+        if (s.displayLevel == AdasSafetyEngine.AlertLevel.NONE) return
+        val edgeColor = when (s.displayLevel) {
             AdasSafetyEngine.AlertLevel.CRITICAL -> criticalRed
             AdasSafetyEngine.AlertLevel.WARNING -> cautionAmber
             else -> teslaBlue
