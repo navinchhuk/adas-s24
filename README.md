@@ -11,6 +11,53 @@ thermal throttling and a live HUD overlay.
 > steering, and its distance estimates are pinhole-camera approximations.
 > Never rely on it in place of attentive driving.
 
+## v3.1.0 — What's new
+
+* **Traffic-light state indicator.** The COCO model only sees a
+  traffic light's presence, so a new `TrafficLightStateDetector`
+  classifies the lit lamp with OpenCV HSV colour analysis of the
+  detected light's box (red on top, yellow in the middle, green at
+  the bottom; each colour scored by the most-lit third of its band,
+  and the winner must clear 8% of its cell and beat the runner-up
+  2:1, otherwise UNKNOWN). The HUD chip now reads "Red light" /
+  "Yellow light" / "Green light" with a matching coloured dot; a RED
+  light within 30 m raises a "Red light ahead" warning. A light
+  whose state is UNKNOWN keeps the old presence-only "Traffic light
+  ahead" info alert, and green/yellow lights raise no alert.
+  Tested on real photos with the shipped `.tflite` + a 1:1 port of
+  the classifier: red light (Montreal intersection) correctly RED
+  (0.130 vs 0.010 yellow), green light (UK) correctly GREEN (0.444);
+  the yellow path was validated on a synthetic lit-amber housing
+  (0.759) because no real yellow-lit photo was detected by the
+  model. A second, unlit detection in the green photo correctly
+  stayed UNKNOWN.
+* **Speed-limit signs — plumbing is in, model is pending.** The
+  safety engine already has `SPEED_LIMIT` ("Speed limit 50", INFO)
+  and `OVER_SPEED_LIMIT` ("Over speed limit", WARNING when GPS speed
+  is 5+ km/h over the active limit), the HUD draws the limit as a
+  round sign chip next to the speed readout (white disc, red ring,
+  black number) with the speed numerals turning red when over the
+  limit, and the newest seen limit is held for 8 s after the sign
+  leaves the frame. What is **not** in this build is the sign model
+  itself: the only suitable pre-trained checkpoint found is the
+  Danish YOLOv8s model `JakobJFL/yolov8-dk-Traffic-Signs` (19
+  classes, km/h limits 30/40/50/60/70/90/100/110/120 — no 20 or 80;
+  22 MB, no licence stated). Loading a `.pt` checkpoint from the
+  internet can run code if the file was tampered with, so the
+  export was **not** run until the user explicitly approves it.
+  Once approved, the plan is a second detector (`SignDetector`,
+  same normalised-box handling as `ObjectDetector`) running on
+  every 2nd processed frame with cached results, feeding the
+  plumbing above. Until then the chip and speed-limit alerts stay
+  hidden and everything else in this release works as described.
+* **Honest limits — light state.** The classifier is a colour
+  heuristic, not a learned classifier: sun glare washing out the
+  lamp, a light seen from the side, a horizontal traffic light, or
+  a red brake light bleeding into the box can fool it — when in
+  doubt it reports UNKNOWN rather than guessing. Very small/distant
+  lights may also be too few pixels to split into three bands and
+  stay UNKNOWN.
+
 ## v3.0.1 — What's new
 
 * **Traffic-sign detection fixed (it never worked — for any object).**
