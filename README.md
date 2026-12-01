@@ -11,6 +11,37 @@ thermal throttling and a live HUD overlay.
 > steering, and its distance estimates are pinhole-camera approximations.
 > Never rely on it in place of attentive driving.
 
+## v2.0.0 — What's new
+
+* **Road-sign + traffic-light detection.** The YOLO11n model already
+  saw COCO classes 9 (traffic light) and 11 (stop sign); v2 enables
+  them, with per-class box colours (amber for traffic lights, red with a
+  "STOP" tag for stop signs) and new safety alerts: "Stop sign ahead"
+  within 25 m (caution) and "Traffic light ahead" within 30 m (info).
+* **Pedestrian-crossing detection.** New `CrosswalkDetector` finds
+  zebra stripes with OpenCV (adaptive threshold + contour grouping, no
+  ML model) and warns "Pedestrian crossing ahead — slow down" within
+  20 m; the HUD draws the crossing as a green striped polygon.
+* **Refreshed HUD.** Top status pill (OK / INFO / CAUTION / CRITICAL),
+  bottom alert banner with the alert message in plain text, larger
+  distance/TTC tags, and per-class box colours (car blue, person
+  orange, bus/truck purple).
+* Same model file — no re-export needed for v2.
+
+### Limitations (honest notes)
+
+* **General road signs beyond stop signs are NOT detected.** The
+  COCO-trained YOLO11n model has no classes for speed limits, yield,
+  no-entry, turn signs, etc. Full sign coverage would need a dedicated
+  traffic-sign model (e.g. trained on GTSRB / Mapillary) swapped in
+  for `adas_detector.tflite`.
+* **Traffic-light alerts are presence-only.** The model cannot tell a
+  light's colour, so the app never claims red or green — it only says
+  a traffic light is ahead.
+* **Crosswalk detection is vision-based** and works best in daylight
+  on clearly marked crossings; faded paint, heavy shadows, rain or
+  night driving reduce it, and it then simply reports no crossing.
+
 ## Folder tree
 
 ```
@@ -34,12 +65,13 @@ adas-s24/
         ├── java/com/adas/s24/
         │   ├── ObjectDetector.kt       # LiteRT Interpreter + GpuDelegate, letterbox, NMS
         │   ├── LaneDetector.kt         # OpenCV Canny + HoughLinesP, EMA lanes, drift
-        │   ├── AdasSafetyEngine.kt     # FCW/TTC, LDW, ToneGenerator, thermal throttle
+        │   ├── CrosswalkDetector.kt    # v2: OpenCV zebra-stripe crossing detection
+        │   ├── AdasSafetyEngine.kt     # FCW/TTC, LDW, stop-sign / light / crosswalk alerts
         │   ├── AdasHudOverlayView.kt   # hardware-accelerated HUD (corridor, boxes, telemetry)
         │   └── MainActivity.kt         # CameraX 1280x720, frame gate, sliders
         └── res/
             ├── layout/activity_main.xml
-            └── values/{themes.xml, strings.xml}
+            └── values/{themes.xml, strings.xml, colors.xml}  # v2: HUD palette
 ```
 
 ## Build & run — exact commands
