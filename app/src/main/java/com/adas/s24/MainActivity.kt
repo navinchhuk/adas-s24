@@ -66,6 +66,10 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var detector: ObjectDetector? = null
+    @Volatile
+    private var signDetector: SignDetector? = null
+    @Volatile
+    private var signClassifier: SignClassifier? = null
     private lateinit var laneDetector: LaneDetector
     private lateinit var crosswalkDetector: CrosswalkDetector
     private lateinit var lightStateDetector: TrafficLightStateDetector
@@ -86,12 +90,12 @@ class MainActivity : AppCompatActivity() {
     private var hudPanelOpen = false
 
     /**
-     * Active speed limit in km/h (v3.1.0) and when a sign was last seen.
-     * Fed by the dedicated sign model once it lands; until then it stays
-     * null and the HUD chip and speed-limit alerts stay hidden. The
-     * newest limit is held for [SIGN_HOLD_MS] after the sign leaves the
-     * frame, so the chip does not flicker away the moment the sign
-     * passes out of view.
+     * Active speed limit in km/h (v3.1.0 plumbing, live since v3.3.0)
+     * and when a sign was last seen. Fed by the two-stage UK sign
+     * pipeline ([SignDetector] + [SignClassifier]); the newest limit
+     * is held for [SIGN_HOLD_MS] after the sign leaves the frame, so
+     * the chip does not flicker away the moment the sign passes out
+     * of view.
      */
     private var activeSpeedLimitKmh: Int? = null
     private var lastSignSeenMs = 0L
@@ -179,6 +183,24 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     binding.statusText.text = getString(R.string.status_detector_failed)
                 }
+            }
+            // Sign pipeline (v3.3.0): independent of the main detector —
+            // a failure here must never break object detection, so it is
+            // initialised and guarded separately. If either model fails
+            // to load, speed-limit recognition stays off and the rest of
+            // the app runs as before.
+            try {
+                val sd = SignDetector(this@MainActivity)
+                val sc = SignClassifier(this@MainActivity)
+                signDetector = sd
+                signClassifier = sc
+                Log.i(
+                    TAG,
+                    "Sign pipeline ready (detector ${sd.backendLabel}, " +
+                        "classifier CPU)"
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Sign models unavailable — speed limits off", e)
             }
         }
 
@@ -348,6 +370,37 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     activeSpeedLimitKmh = null
                 }
+                // Speed-limit pipeline (v3.3.0), every 2nd processed
+                // frame: the UK sign detector is a second YOLO model,
+                // so it runs at half rate and never blocks the main
+                // detector — a slow sign pass only costs a dropped
+                // frame via the frame gate. Largest box first: the
+                // closest sign is the one being passed. A failure here
+                // is swallowed so the rest of the pipeline keeps running.
+                if (frameIdx % 2L == 0L) {
+                    try {
+                        val sd = signDetector
+                        val sc = signClassifier
+                        if (sd != null && sc != null) {
+                            val (signDets, _) = sd.detect(rotated)
+                            val candidates = signDets
+                                .filter { it.group in SignDetector.CLASSIFY_GROUPS }
+                                .sortedByDescending {
+                                    it.rect.width() * it.rect.height()
+                                }
+                            for (sign in candidates) {
+                                val limit = sc.classifyFrame(rotated, sign.rect)
+                                if (limit != null) {
+                                    activeSpeedLimitKmh = limit
+                                    lastSignSeenMs = now
+                                    break
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Sign pipeline failed", e)
+                    }
+                }
                 val safetyState = safetyEngine.update(
                     detections, laneResult, rotated.width, now, crosswalkResult,
                     speedLimitKmh = activeSpeedLimitKmh,
@@ -430,6 +483,14 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             detector?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            signDetector?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            signClassifier?.close()
         } catch (_: Exception) {
         }
         try {
