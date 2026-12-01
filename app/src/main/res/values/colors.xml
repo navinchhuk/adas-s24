@@ -1,31 +1,50 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v2.0.0 HUD palette. Detection box colours live in
-     ObjectDetector.CLASS_COLORS (same hex values); this file covers HUD
-     chrome (status pill, banners, corridor, crosswalk). -->
+<!-- v3.0.0 Tesla-inspired palette. Near-black translucent surfaces,
+     white / light-grey text, Tesla blue #3E6AE1 as the main accent.
+     Detection box colours are muted (desaturated) versions of the v2
+     palette so they sit quietly on the dark theme; they mirror
+     ObjectDetector.CLASS_COLORS, which is the single source of truth
+     for detection colours, while this file covers HUD chrome. -->
 <resources>
-    <!-- Status pill / corridor states -->
-    <color name="hud_ok_green">#4CAF50</color>
-    <color name="hud_caution_amber">#FF9800</color>
-    <color name="hud_critical_red">#F44336</color>
-    <color name="hud_info_blue">#2196F3</color>
+    <!-- Tesla accent -->
+    <color name="tesla_blue">#3E6AE1</color>
+    <color name="tesla_blue_soft">#6E94E8</color>
 
-    <!-- Detection box colours (mirror ObjectDetector.CLASS_COLORS) -->
-    <color name="box_car_blue">#2196F3</color>
-    <color name="box_person_orange">#FF9800</color>
-    <color name="box_bicycle_teal">#26A69A</color>
-    <color name="box_motorcycle_green">#4CAF50</color>
-    <color name="box_bus_purple">#9C27B0</color>
-    <color name="box_truck_purple">#7E57C2</color>
-    <color name="box_traffic_light_amber">#FFC107</color>
-    <color name="box_stop_sign_red">#F44336</color>
+    <!-- HUD chrome -->
+    <color name="hud_surface">#E6121216</color>
+    <color name="hud_surface_faint">#99121216</color>
+    <color name="hud_text_primary">#F2F3F5</color>
+    <color name="hud_text_muted">#9AA1AC</color>
+    <color name="hud_text_dim">#6E7681</color>
 
-    <!-- Crosswalk stripes -->
-    <color name="crosswalk_green">#4CAF50</color>
+    <!-- State colours: healthy = Tesla blue, caution = amber, critical = red -->
+    <color name="hud_state_blue">#3E6AE1</color>
+    <color name="hud_state_gray">#6E7681</color>
+    <color name="hud_caution_amber">#F5A524</color>
+    <color name="hud_critical_red">#E5484D</color>
+
+    <!-- Lane visualisation: thin blue lines with a faint corridor band -->
+    <color name="hud_lane_blue">#3E6AE1</color>
+    <color name="hud_corridor_fill">#1A3E6AE1</color>
+
+    <!-- Detection box colours (muted; mirror ObjectDetector.CLASS_COLORS) -->
+    <color name="box_car_blue">#7A9BD6</color>
+    <color name="box_person_orange">#D99A5B</color>
+    <color name="box_bicycle_teal">#5FA8A0</color>
+    <color name="box_motorcycle_green">#7FA97A</color>
+    <color name="box_bus_purple">#9B7EBD</color>
+    <color name="box_truck_purple">#8A7BB8</color>
+    <color name="box_traffic_light_amber">#D9A441</color>
+    <color name="box_stop_sign_red">#D95D5D</color>
+
+    <!-- Crosswalk stripes (muted green) -->
+    <color name="crosswalk_green">#6FAF7B</color>
 
     <!-- Label / telemetry backgrounds -->
-    <color name="hud_label_bg">#AA000000</color>
-    <color name="hud_telemetry_bg">#96000000</color>
-    <color name="hud_banner_bg_critical">#C8B71C1C</color>
-    <color name="hud_banner_bg_warning">#C8FF9800</color>
-    <color name="hud_banner_bg_info">#C82196F3</color>
+    <color name="hud_label_bg">#D9121216</color>
+    <color name="hud_telemetry_bg">#00000000</color>
+
+    <!-- Alert card: near-black card for every level; the coloured left
+         edge (blue / amber / red) carries the severity. -->
+    <color name="hud_banner_bg">#E6121216</color>
 </resources>

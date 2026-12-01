@@ -3,6 +3,7 @@
     <string name="app_name">ADAS S24</string>
 
     <string name="camera_permission_required">Camera permission is required for ADAS to work.</string>
+    <string name="location_permission_denied">Location permission denied — speed readout will show “--”. The rest of ADAS still works.</string>
 
     <string name="horizon_label">Horizon (vanishing point Y):</string>
     <string name="horizon_default">0.55</string>
