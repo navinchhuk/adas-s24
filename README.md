@@ -11,6 +11,67 @@ thermal throttling and a live HUD overlay.
 > steering, and its distance estimates are pinhole-camera approximations.
 > Never rely on it in place of attentive driving.
 
+## v3.3.0 — What's new
+
+* **Speed-limit signs — shipped.** The two-stage UK model
+  `pgodlews/uk-traffic-signs-yolo11` (AGPL-3.0; the user
+  explicitly approved loading and testing it on 2026-12-01, after
+  the Danish model was rejected) now runs as a second detector:
+  (1) `multi8-v4-s` (YOLO11s, 8 sign groups, detector mAP50
+  0.855; hand-checked speed-limit test 148/161 found, 92%) finds
+  sign regions; (2) `cls-tsrgd54-v9-reviewed` (YOLO11n-cls on
+  96×96 crops, 54 UK classes) reads the value from each region.
+  Both were exported to `.tflite` (`w8a32`, detector
+  `[1, 12, 8400]`, classifier `[1, 54]`) and tested on real
+  photos before wiring in — see `scripts/test_uk_sign_models.py`.
+  The sign pipeline runs on every 2nd processed frame with cached
+  results, so it never blocks the main detector, and the v3.1.0
+  plumbing is now live: the round limit chip next to the speed
+  readout, a "Speed limit 50" info alert, an "Over speed limit"
+  warning when GPS speed is 5+ km/h over the active limit (the
+  speed numerals turn red too), and the newest limit held for 8 s
+  after the sign leaves the frame.
+* **Test results (shipped `.tflite` models, real photos).**
+  Detector: UK 20 mph signs found at 0.87–0.90 and read as
+  `speed_20` at 1.00; a 7.5 t weight-limit sign correctly grouped
+  as red-circle-other and read as `weight_limit_7_5t` at 1.00 (no
+  limit shown); a Netherlands board's 100 and 120 circles came
+  back as `other` (0.99–1.00) and were correctly rejected; night
+  street and town-sign photos produced no speed-limit detection.
+  A Netherlands 50 circle, cropped correctly, reads `speed_50`
+  at 1.00. Boxes are normalised 0..1 like the main model
+  (verified by running it), and the same ×640 scaling applies.
+* **Mapping: the digits are read as km/h.** The classifier reads
+  the digits printed on the sign. Cambodian speed-limit signs
+  show km/h, so the digits are used as km/h directly
+  (`speed_50` -> 50 km/h). This is correct for Cambodian signs
+  (the user drives in Cambodia). A UK sign showing "30" means
+  30 mph there; this app would show it as 30 km/h — that tradeoff
+  is deliberate: converting mph to km/h would be wrong for every
+  Cambodian sign (a Cambodian "50" would read as 80).
+* **Acceptance gate.** A limit is shown only when the best
+  speed class (restricted to the speed classes + `other`, per the
+  model card) scores >= 0.70. Correct reads scored 1.00 on the
+  test photos; the one observed misread — an 80-end sign read as
+  30 — scored 0.55 and is rejected by the gate. The classifier
+  output is already a probability distribution (the exporter
+  includes the softmax): do NOT apply softmax again, or a
+  confident 0.998 becomes ~0.05 and every answer looks like noise
+  (found during testing — see `SignClassifier.kt`).
+* **Honest limits.** The classifier only knows digits 20–70
+  (UK mph values). Cambodian 80 and 90 km/h signs have no class:
+  they come back as `other` and are not shown, never as a wrong
+  number. US rectangular "SPEED LIMIT" signs are not detected as
+  speed limits (the detector calls them direction-info) — only
+  round red-ring signs work. A cluttered multi-sign board hid one
+  50 circle from the detector (0.085 — the neighbouring circles
+  were found at 0.79–0.87); standalone signs on poles are
+  detected reliably. The `national_speed_limit` class has no
+  number, so it never produces a limit. Very small/distant signs
+  may still be missed (YOLO small-object limit). The model files
+  are AGPL-3.0 and are NOT in the public repo — they live only in
+  `app/src/main/assets/` locally and inside the release APK.
+
 ## v3.2.0 — What's new
 
 * **Traffic lights are now actually visible.** Two changes, because
@@ -222,6 +283,10 @@ adas-s24/
 │   ├── export_sign_model.py            # Danish sign model export (v3.2.0: model
 │   │                                   # REJECTED after testing — reads values
 │   │                                   # wrong; see its docstring)
+│   ├── export_uk_sign_models.py        # v3.3.0: UK detector + classifier ->
+│   │                                   # LiteRT export + tensor inspection
+│   ├── test_uk_sign_models.py          # v3.3.0: run the exported UK sign
+│   │                                   # models on real photos
 │   └── requirements.txt                # ultralytics[export-litert], ai-edge-litert
 └── app/
     ├── build.gradle.kts                # namespace com.adas.s24, compileSdk 34
@@ -229,11 +294,16 @@ adas-s24/
     └── src/main/
         ├── AndroidManifest.xml         # CAMERA permission, landscape lock
         ├── assets/
-        │   └── adas_detector.tflite    # <-- created by scripts/export_model.py
+        │   ├── adas_detector.tflite    # <-- created by scripts/export_model.py
+        │   ├── sign_detector.tflite    # v3.3.0: UK sign detector (NOT in the
+        │   └── sign_classifier.tflite  #   public repo — AGPL-3.0; local + APK only)
         ├── java/com/adas/s24/
         │   ├── ObjectDetector.kt       # LiteRT Interpreter + GpuDelegate, letterbox, NMS
+        │   ├── SignDetector.kt         # v3.3.0: UK sign-group detector (stage 1)
+        │   ├── SignClassifier.kt       # v3.3.0: UK sign classifier (stage 2, 96x96 crops)
         │   ├── LaneDetector.kt         # OpenCV Canny + HoughLinesP, EMA lanes, drift
         │   ├── CrosswalkDetector.kt    # v2: OpenCV zebra-stripe crossing detection
+        │   ├── TrafficLightStateDetector.kt  # v3.1.0: HSV red/yellow/green light state
         │   ├── AdasSafetyEngine.kt     # FCW/TTC, LDW, stop-sign / light / crosswalk alerts
         │   ├── AdasHudOverlayView.kt   # v3: Tesla-style dark HUD, GPS speed readout
         │   ├── SpeedTracker.kt         # v3: GPS speed (LocationManager, GPS only)
@@ -411,6 +481,13 @@ Post-processing (Kotlin, mirrors the export exactly):
 - Boxes are mapped back to camera pixels with the letterbox inverse
   (subtract pad, divide by scale) and clamped to the frame.
 
+### Sign models (v3.3.0)
+
+| Model | Input | Output | Notes |
+|---|---|---|---|
+| Sign detector (`sign_detector.tflite`, UK `multi8-v4-s`, YOLO11s) | `[1, 3, 640, 640]` (NCHW), FLOAT32 | `[1, 12, 8400]`, FLOAT32 | Rows 0..3 = (cx, cy, w, h) **normalised to 0..1** (verified by running it: max box value 1.089–1.386); rows 4..11 = 8 group scores. Confidence 0.35, IoU 0.45 per-group NMS. |
+| Sign classifier (`sign_classifier.tflite`, UK `cls-tsrgd54-v9-reviewed`, YOLO11n-cls) | `[1, 3, 96, 96]` (NCHW), FLOAT32 | `[1, 54]`, FLOAT32 | **Output is already probabilities (sums to 1.0)** — do NOT apply softmax again. Input is a sign crop (top-square rule + 15% pad), resized to 96x96. Only speed classes + `other` are considered; a limit needs >= 0.70. |
+
 ## How the pieces fit
 
 - **MainActivity** — CameraX `Preview` + `ImageAnalysis` at 1280x720,
@@ -465,10 +542,15 @@ Post-processing (Kotlin, mirrors the export exactly):
    past 4.12.0.
 5. **APK is arm64-v8a only** (`abiFilters`). The S24 is arm64; remove the
    filter if the app must run on 32-bit devices.
-6. **The model file is not in this repo.** Run `scripts/export_model.py`
+6. **The model files are not in this repo.** Run `scripts/export_model.py`
    before building; the build will fail at runtime (not compile time) if
-   `app/src/main/assets/adas_detector.tflite` is missing.
-7. **Debug APK built 2026-11-30** (Gradle 8.11.1, AGP 8.7.3, Kotlin
+   `app/src/main/assets/adas_detector.tflite` is missing. The same
+   applies to the v3.3.0 sign models (`sign_detector.tflite`,
+   `sign_classifier.tflite` — AGPL-3.0, see
+   `scripts/export_uk_sign_models.py`); they are never uploaded to the
+   public repo and live only in the local assets folder and the
+   release APK.
+7. **Debug APK built 2026-12-01** (Gradle 8.11.1, AGP 8.7.3, Kotlin
    2.0.21, JDK 17): `app/build/outputs/apk/debug/app-debug.apk`
-   (37.5 MB). See "Building in this sandbox" below for the environment
-   the APK was built in.
+   (48.7 MB, v3.3.0). See "Building in this sandbox" below for the
+   environment the APK was built in.
