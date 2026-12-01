@@ -13,6 +13,9 @@
     <string name="sensitivity_default">150</string>
     <string name="sensitivity_value">%d</string>
 
+    <string name="calibration_settings">Calibration settings</string>
+    <string name="calibration_done">Done</string>
+
     <string name="status_starting">Starting ADAS…</string>
     <string name="status_ready">Ready — %1$s · OpenCV %2$s</string>
     <string name="status_detector_failed">Detector failed to start — check the model file (see logcat).</string>
