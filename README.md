@@ -11,6 +11,34 @@ thermal throttling and a live HUD overlay.
 > steering, and its distance estimates are pinhole-camera approximations.
 > Never rely on it in place of attentive driving.
 
+## v3.0.1 — What's new
+
+* **Traffic-sign detection fixed (it never worked — for any object).**
+  Testing the shipped `.tflite` on real photos showed the model fires
+  strongly for signs (stop sign 0.77 close-up, 0.93 at driving
+  distance, 0.86 far away; traffic light 0.85 close-up), but the app
+  detected *nothing at all*: the litert-torch export emits box
+  coordinates **normalised to 0..1**, while the app read them as
+  640-px values, so every box collapsed to under 4 px and the
+  small-box filter discarded it. `ObjectDetector` now scales the
+  boxes to 640-px space (tolerating a future re-export that emits
+  pixels). Cars, people and signs all work with this one fix; the
+  0.25 confidence threshold is unchanged.
+* **Calibration panel no longer blocks the camera.** The horizon and
+  lane-sensitivity sliders are hidden by default; a small gear button
+  (bottom-right) opens the panel, and a Done button closes it. The
+  sliders behave exactly as before. The alert card floats higher
+  (300dp above the bottom) while the panel is open so it never
+  overlaps the sliders, and the status line now sits bottom-left
+  outside the panel so it stays visible.
+* **Honest limit — speed-limit signs still cannot work.** This model
+  (YOLO11n, COCO classes) has no speed-limit or other road-sign
+  class: a clear Speed Limit 20 sign scores at most 0.05 for any
+  class. Stop signs and traffic lights are the only signs this model
+  can ever recognise; anything else needs a dedicated traffic-sign
+  model. Very small/distant traffic lights (e.g. tiny lights in a
+  wide dusk shot) can also fall below the 0.25 threshold.
+
 ## v3.0.0 — What's new
 
 * **Tesla-inspired dark UI.** Near-black translucent surfaces, white /
@@ -264,13 +292,13 @@ agree at runtime:
 | Tensor | Shape | Dtype | Notes |
 |---|---|---|---|
 | Input | `[1, 3, 640, 640]` (NCHW) | FLOAT32 | Letterboxed 640x640, 114-grey padding, values 0..1 |
-| Output | `[1, 84, 8400]` | FLOAT32 | Rows 0..3 = (cx, cy, w, h) in 640-px space; rows 4..83 = 80 COCO scores; one column per anchor |
+| Output | `[1, 84, 8400]` | FLOAT32 | Rows 0..3 = (cx, cy, w, h) **normalised to 0..1** (the litert-torch export normalises boxes — verified 2026-12-01: cx spans 0.005..0.996, while the FP32 `.pt` emits 0..640); Kotlin scales them ×640 before the letterbox inverse. Rows 4..83 = 80 COCO scores; one column per anchor |
 
 Post-processing (Kotlin, mirrors the export exactly):
 
 - Confidence threshold **0.25**, IoU **0.45** NMS (per class).
 - Road classes only: person (0), bicycle (1), car (2), motorcycle (3),
-  bus (5), truck (7).
+  bus (5), truck (7), traffic light (9), stop sign (11).
 - Boxes are mapped back to camera pixels with the letterbox inverse
   (subtract pad, divide by scale) and clamped to the frame.
 
@@ -283,7 +311,8 @@ Post-processing (Kotlin, mirrors the export exactly):
   skips frames when thermally throttled. Detection + lane detection run
   concurrently on `Dispatchers.Default`; the HUD is updated on the main
   thread. Two sliders calibrate the vanishing-point Y (horizon, 0.40–0.70)
-  and the Canny high threshold (80–250) live.
+  and the Canny high threshold (80–250) live; the panel is hidden by
+  default behind a gear button (bottom-right) and closed with Done.
 - **ObjectDetector** — LiteRT `Interpreter` with `GpuDelegate`
   (sustained-speed preference, precision-loss allowed) and a try/catch
   fallback to 4-thread CPU + XNNPACK. Letterbox pre-processing,
