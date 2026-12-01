@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v2.0.0 HUD palette. Detection box colours live in
+     ObjectDetector.CLASS_COLORS (same hex values); this file covers HUD
+     chrome (status pill, banners, corridor, crosswalk). -->
+<resources>
+    <!-- Status pill / corridor states -->
+    <color name="hud_ok_green">#4CAF50</color>
+    <color name="hud_caution_amber">#FF9800</color>
+    <color name="hud_critical_red">#F44336</color>
+    <color name="hud_info_blue">#2196F3</color>
+
+    <!-- Detection box colours (mirror ObjectDetector.CLASS_COLORS) -->
+    <color name="box_car_blue">#2196F3</color>
+    <color name="box_person_orange">#FF9800</color>
+    <color name="box_bicycle_teal">#26A69A</color>
+    <color name="box_motorcycle_green">#4CAF50</color>
+    <color name="box_bus_purple">#9C27B0</color>
+    <color name="box_truck_purple">#7E57C2</color>
+    <color name="box_traffic_light_amber">#FFC107</color>
+    <color name="box_stop_sign_red">#F44336</color>
+
+    <!-- Crosswalk stripes -->
+    <color name="crosswalk_green">#4CAF50</color>
+
+    <!-- Label / telemetry backgrounds -->
+    <color name="hud_label_bg">#AA000000</color>
+    <color name="hud_telemetry_bg">#96000000</color>
+    <color name="hud_banner_bg_critical">#C8B71C1C</color>
+    <color name="hud_banner_bg_warning">#C8FF9800</color>
+    <color name="hud_banner_bg_info">#C82196F3</color>
+</resources>
