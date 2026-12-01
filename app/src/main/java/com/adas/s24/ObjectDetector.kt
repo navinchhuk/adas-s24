@@ -57,7 +57,10 @@ import kotlin.math.roundToInt
  * The letterbox scale/pad are tracked so boxes map back to camera pixels.
  *
  * ## Post-processing
- * Confidence >= 0.25, IoU 0.45 NMS (per class), road classes only:
+ * Confidence >= 0.25 (0.18 for traffic lights, class 9 — v3.2.0:
+ * realistic driving-distance lights score 0.20–0.24 while streets
+ * with no lights score nothing above 0.10), IoU 0.45 NMS (per class),
+ * road classes only:
  * person (0), bicycle (1), car (2), motorcycle (3), bus (5), truck (7),
  * traffic light (9), stop sign (11). v2.0.0 added classes 9 and 11 — no
  * model re-export was needed, both are already in the [1, 84, 8400]
@@ -74,6 +77,23 @@ class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
         const val CONFIDENCE_THRESHOLD = 0.25f
         const val IOU_THRESHOLD = 0.45f
         const val LETTERBOX_GRAY = 114
+
+        /**
+         * Traffic lights are small and far away by the time they
+         * matter: realistic driving-distance lights score 0.20–0.24
+         * on the shipped .tflite (v3.2.0 test — close lights score
+         * 0.84–0.91), just under the 0.25 default, while streets with
+         * no lights at all score nothing above 0.10. Class 9
+         * therefore gets its own lower threshold; everything else
+         * keeps 0.25. See the v3.2.0 README section for the numbers.
+         */
+        const val TRAFFIC_LIGHT_CONFIDENCE_THRESHOLD = 0.18f
+
+        /** Per-class confidence threshold: traffic lights (9) are
+         * small and distant, so they get a lower bar than the rest. */
+        fun confidenceThresholdFor(classId: Int): Float =
+            if (classId == 9) TRAFFIC_LIGHT_CONFIDENCE_THRESHOLD
+            else CONFIDENCE_THRESHOLD
 
         /** Road classes only — everything else the model sees is ignored. */
         val ROAD_CLASSES = setOf(0, 1, 2, 3, 5, 7, 9, 11)
@@ -338,7 +358,7 @@ class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
                     bestClass = k
                 }
             }
-            if (bestScore < CONFIDENCE_THRESHOLD) continue
+            if (bestScore < confidenceThresholdFor(bestClass)) continue
             if (bestClass !in ROAD_CLASSES) continue
 
             // Letterbox inverse: 640-space -> source pixels.

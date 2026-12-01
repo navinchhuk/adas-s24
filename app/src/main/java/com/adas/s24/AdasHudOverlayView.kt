@@ -50,6 +50,15 @@ import kotlin.math.max
  *    active limit. The limit itself comes from the dedicated sign
  *    model (see README); until it lands, the chip simply stays hidden.
  *
+ * v3.2.0 — traffic lights made unmissable. Driving-distance
+ * lights score 0.20–0.24 on the shipped model, just under the old
+ * 0.25 threshold, so class 9 now uses a 0.18 threshold (see
+ * ObjectDetector). And a prominent traffic-light panel sits under
+ * the telemetry: a vertical three-lamp icon with the active lamp
+ * lit plus a bold "RED LIGHT" / "GREEN LIGHT" label for the
+ * nearest detected light, hidden when no light is detected. The
+ * small box chip alone was too easy to miss at driving distance.
+ *
  * Still rendered, all scaled from camera-frame pixels to view pixels:
  *  - one bounding box per detection with a "label 12.3m TTC 2.1s" chip
  *    (the primary in-path vehicle gets a red/amber box, others use
@@ -205,6 +214,32 @@ class AdasHudOverlayView @JvmOverloads constructor(
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
+    /** Prominent traffic-light panel (v3.2.0): dark housing, three
+     * lamps with the active one lit, bold state label. */
+    private val panelBgPaint = Paint().apply {
+        color = Color.argb(205, 18, 18, 22)
+    }
+    private val lampDimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(66, 66, 70)
+        style = Paint.Style.FILL
+    }
+    private val lampGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val lampPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val panelLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 21f * density
+        style = Paint.Style.FILL
+        isFakeBoldText = true
+    }
+    private val panelDistPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = textMuted
+        textSize = 14f * density
+        style = Paint.Style.FILL
+    }
 
     private val corridorPath = Path()
     private val labelRect = RectF()
@@ -268,6 +303,7 @@ class AdasHudOverlayView @JvmOverloads constructor(
         drawSpeed(canvas, s)
         drawSpeedLimitChip(canvas, s)
         drawTelemetry(canvas, s)
+        drawTrafficLightPanel(canvas, s)
         drawAdasPill(canvas, s)
         drawAlertCard(canvas, s)
     }
@@ -506,6 +542,76 @@ class AdasHudOverlayView @JvmOverloads constructor(
         for (line in lines) {
             canvas.drawText(line, 16f * density, y, telemetryPaint)
             y += 21f * density
+        }
+    }
+
+    /**
+     * Prominent traffic-light panel (v3.2.0) for the NEAREST detected
+     * light: a vertical three-lamp icon (red top, yellow middle,
+     * green bottom — the active lamp lit, with a glow) plus a bold
+     * state label and the distance. It sits top-left under the
+     * telemetry block, clear of the speed readout, the ADAS pill,
+     * the alert card and the bottom status line. Hidden entirely
+     * when no light is detected, so it never shows a stale state;
+     * a light whose state is UNKNOWN still shows the housing with
+     * no lamp lit and a plain "TRAFFIC LIGHT" label, so the driver
+     * at least sees that a light was detected.
+     */
+    private fun drawTrafficLightPanel(canvas: Canvas, s: OverlayState) {
+        val light = s.detections
+            .filter { it.classId == 9 }
+            .minByOrNull {
+                if (it.distanceMeters.isFinite()) it.distanceMeters
+                else Float.MAX_VALUE
+            } ?: return
+        val litColor = when (light.lightState) {
+            TrafficLightState.RED -> criticalRed
+            TrafficLightState.YELLOW -> cautionAmber
+            TrafficLightState.GREEN -> crosswalkGreen
+            TrafficLightState.UNKNOWN -> null
+        }
+        val label = when (light.lightState) {
+            TrafficLightState.RED -> "RED LIGHT"
+            TrafficLightState.YELLOW -> "YELLOW LIGHT"
+            TrafficLightState.GREEN -> "GREEN LIGHT"
+            TrafficLightState.UNKNOWN -> "TRAFFIC LIGHT"
+        }
+        // Below the telemetry block: speed numerals (~76dp) + "KM/H"
+        // + 30dp gap + up to three 21dp telemetry lines + 14dp gap.
+        val top = (16f + 76f * 0.78f + 26f + 30f + 21f * 3f + 14f) * density
+        val left = 16f * density
+        val housingW = 40f * density
+        val housingH = 92f * density
+        canvas.drawRoundRect(
+            left, top, left + housingW, top + housingH,
+            10f * density, 10f * density, panelBgPaint
+        )
+        val cx = left + housingW / 2f
+        val lampR = 10f * density
+        val lamps = listOf(
+            top + housingH * 0.20f to criticalRed,
+            top + housingH * 0.50f to cautionAmber,
+            top + housingH * 0.80f to crosswalkGreen
+        )
+        for ((cy, color) in lamps) {
+            if (litColor != null && litColor == color) {
+                lampGlowPaint.color = color
+                lampGlowPaint.alpha = 70
+                canvas.drawCircle(cx, cy, lampR + 6f * density, lampGlowPaint)
+                lampPaint.color = color
+                canvas.drawCircle(cx, cy, lampR, lampPaint)
+            } else {
+                canvas.drawCircle(cx, cy, lampR, lampDimPaint)
+            }
+        }
+        val labelX = left + housingW + 12f * density
+        panelLabelPaint.color = litColor ?: Color.WHITE
+        canvas.drawText(label, labelX, top + housingH * 0.42f, panelLabelPaint)
+        if (light.distanceMeters.isFinite()) {
+            canvas.drawText(
+                "%.0f m ahead".format(light.distanceMeters),
+                labelX, top + housingH * 0.74f, panelDistPaint
+            )
         }
     }
 
