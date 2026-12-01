@@ -68,7 +68,10 @@ class AdasHudOverlayView @JvmOverloads constructor(
         val frameWidth: Int,
         val frameHeight: Int,
         /** GPS speed in km/h; NaN when there is no fix yet. */
-        val speedKmh: Float
+        val speedKmh: Float,
+        /** True while the calibration panel is open — the alert card
+         * floats higher so it never overlaps the sliders. */
+        val panelOpen: Boolean
     )
 
     private val lock = Any()
@@ -189,7 +192,8 @@ class AdasHudOverlayView @JvmOverloads constructor(
         frameWidth: Int,
         frameHeight: Int,
         crosswalk: CrosswalkDetector.CrosswalkResult? = null,
-        speedKmh: Float = Float.NaN
+        speedKmh: Float = Float.NaN,
+        panelOpen: Boolean = false
     ) {
         synchronized(lock) {
             state = OverlayState(
@@ -206,7 +210,8 @@ class AdasHudOverlayView @JvmOverloads constructor(
                 alertLevel = safetyState.alertLevel,
                 frameWidth = frameWidth,
                 frameHeight = frameHeight,
-                speedKmh = speedKmh
+                speedKmh = speedKmh,
+                panelOpen = panelOpen
             )
         }
         postInvalidate()
@@ -436,9 +441,9 @@ class AdasHudOverlayView @JvmOverloads constructor(
     /**
      * The single alert card: a clean dark card with a coloured left edge
      * (blue info / amber caution / red critical) and one clear line of
-     * text. It floats just above the calibration panel (~200dp tall, so
-     * the card sits 240dp above the bottom edge) and never overlaps the
-     * sliders.
+     * text. It floats just above the bottom edge — 240dp up when the
+     * calibration panel is hidden, 300dp up while the panel is open —
+     * and never overlaps the sliders.
      */
     private fun drawAlertCard(canvas: Canvas, s: OverlayState) {
         val topAlert = s.alerts.firstOrNull() ?: return
@@ -451,7 +456,10 @@ class AdasHudOverlayView @JvmOverloads constructor(
         val cardWidth = width * 0.72f
         val cardHeight = 54f * density
         val cardLeft = (width - cardWidth) / 2f
-        val cardBottom = height - 240f * density
+        // Panel is ~250dp tall when open (sliders + Done); the card
+        // floats above it. When hidden, 240dp clears the bottom corner
+        // controls (status text, gear button).
+        val cardBottom = height - (if (s.panelOpen) 300f else 240f) * density
         val cardTop = cardBottom - cardHeight
         cardRect.set(cardLeft, cardTop, cardLeft + cardWidth, cardBottom)
         canvas.drawRoundRect(cardRect, 12f * density, 12f * density, bannerBgPaint)

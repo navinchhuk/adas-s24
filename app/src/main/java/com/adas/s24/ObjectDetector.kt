@@ -40,8 +40,16 @@ import kotlin.math.roundToInt
  *    `[1, 640, 640, 3]`; this class reads the input tensor shape at runtime
  *    and fills the buffer in whichever layout the model actually has.)
  *  - Output: FLOAT32, shape `[1, 84, 8400]` — raw predictions, no embedded
- *    NMS: rows 0..3 are (cx, cy, w, h) in 640-px input space, rows 4..83
- *    are the 80 COCO class scores, one column per anchor.
+ *    NMS: rows 0..3 are (cx, cy, w, h), rows 4..83 are the 80 COCO class
+ *    scores, one column per anchor.
+ *    **Box coordinates are NORMALISED to 0..1, not 640-px values.**
+ *    Verified 2026-12-01 against the shipped model: cx spans
+ *    0.005..0.996 while the FP32 `.pt` weights emit 0..640 — the
+ *    litert-torch exporter normalises the boxes. [parseAndNms] scales
+ *    them to 640-px letterbox space (tolerating a future re-export that
+ *    emits pixels). The original code read them as pixels, so every
+ *    rect collapsed to under 4 px and the small-box filter dropped
+ *    every detection — signs, cars, everything (v3.0.1 fix).
  * `scripts/export_model.py` prints and asserts this exact layout.
  *
  * ## Pre-processing
@@ -284,10 +292,11 @@ class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
     }
 
     /**
-     * Parses the raw [1, 84, 8400] output: rows 0..3 are (cx, cy, w, h) in
-     * 640-px letterbox space, rows 4..83 are class scores. Maps boxes back
-     * to source-image pixels via the letterbox inverse, then applies
-     * per-class NMS.
+     * Parses the raw [1, 84, 8400] output: rows 0..3 are (cx, cy, w, h)
+     * NORMALISED to 0..1 (see the tensor-contract note above), rows 4..83
+     * are class scores. Boxes are scaled to 640-px letterbox space, then
+     * mapped back to source-image pixels via the letterbox inverse, then
+     * per-class NMS is applied.
      */
     private fun parseAndNms(
         rows: Array<FloatArray>,
@@ -297,12 +306,26 @@ class ObjectDetector(context: Context, modelAssetPath: String = MODEL_ASSET) {
         srcWidth: Int,
         srcHeight: Int
     ): List<Detection> {
+        // The exported model emits box coordinates normalised to 0..1
+        // (verified 2026-12-01: cx max 0.996 on the .tflite vs 637 on the
+        // FP32 .pt). Scale to 640-px letterbox space; if a future
+        // re-export emits pixel coordinates instead (max > 1.5), use
+        // them as-is. Without this, every rect was < 4 px wide and the
+        // small-box filter below dropped every detection.
+        var maxBox = 0f
+        for (i in 0 until NUM_ANCHORS) {
+            maxBox = maxOf(
+                maxBox, rows[0][i], rows[1][i], rows[2][i], rows[3][i]
+            )
+        }
+        val boxScale = if (maxBox <= 1.5f) INPUT_SIZE.toFloat() else 1f
+
         val candidates = ArrayList<Detection>(64)
         for (i in 0 until NUM_ANCHORS) {
-            val cx = rows[0][i]
-            val cy = rows[1][i]
-            val w = rows[2][i]
-            val h = rows[3][i]
+            val cx = rows[0][i] * boxScale
+            val cy = rows[1][i] * boxScale
+            val w = rows[2][i] * boxScale
+            val h = rows[3][i] * boxScale
             var bestClass = -1
             var bestScore = 0f
             for (k in 0 until NUM_CLASSES) {

@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
+import android.view.View
 import android.view.WindowManager
 import android.widget.SeekBar
 import android.widget.Toast
@@ -76,6 +77,9 @@ class MainActivity : AppCompatActivity() {
     private var fpsEma = 0f
     private var lastProcessedMs = 0L
 
+    /** True while the calibration panel is open (gear button toggles it). */
+    private var hudPanelOpen = false
+
     /**
      * Camera + location in one request. Location is optional: if it is
      * denied the app still runs fully and the speed readout shows "--"
@@ -137,6 +141,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         setupCalibrationSliders()
+        setupCalibrationPanel()
 
         // Initialise the detector off the main thread (model mmap + delegate).
         lifecycleScope.launch(Dispatchers.Default) {
@@ -185,6 +190,29 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         speedTracker.stop()
+    }
+
+    /**
+     * Calibration panel: hidden by default so it never blocks the camera
+     * view. The gear button (bottom-right) opens it, Done closes it.
+     * The sliders themselves are untouched — same behaviour as before.
+     */
+    private fun setupCalibrationPanel() {
+        binding.settingsButton.setOnClickListener {
+            setCalibrationPanelVisible(true)
+        }
+        binding.calibrationDoneButton.setOnClickListener {
+            setCalibrationPanelVisible(false)
+        }
+    }
+
+    private fun setCalibrationPanelVisible(visible: Boolean) {
+        hudPanelOpen = visible
+        binding.calibrationPanel.visibility =
+            if (visible) View.VISIBLE else View.GONE
+        // The gear button sits under the open panel, so hide it too.
+        binding.settingsButton.visibility =
+            if (visible) View.GONE else View.VISIBLE
     }
 
     /** Horizon (vanishing-point Y) and Canny-sensitivity calibration sliders. */
@@ -314,7 +342,8 @@ class MainActivity : AppCompatActivity() {
                         frameWidth = rotated.width,
                         frameHeight = rotated.height,
                         crosswalk = crosswalkResult,
-                        speedKmh = speedTracker.speedKmh
+                        speedKmh = speedTracker.speedKmh,
+                        panelOpen = hudPanelOpen
                     )
                 }
             } catch (e: Exception) {
